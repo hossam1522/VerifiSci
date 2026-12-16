@@ -1,14 +1,23 @@
+// Package pdf downloads PDFs and extracts text from them.
+//
+// Text quality: poppler-utils' pdftotext gives by far the cleanest text and is
+// used when installed; the pure-Go fallback (ledongthuc/pdf) is rougher.
 package pdf
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"github.com/hossam1522/VerifiSci/pkg/client"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ledongthuc/pdf"
@@ -29,21 +38,99 @@ var (
 
 	inlineAckPattern = regexp.MustCompile(`(?i)\b(?:acknowledg(?:e)?ments?|ackno\s*wledg(?:e)?ments?|references|refer\s*ences|bibliography)\b`)
 	nextSecPattern   = regexp.MustCompile(`^\d+\s+[A-Z][a-zA-Z\s]{2,40}$`)
+
+	ligatures = strings.NewReplacer("ﬀ", "ff", "ﬁ", "fi", "ﬂ", "fl", "ﬃ", "ffi", "ﬄ", "ffl", "ﬅ", "st", "ﬆ", "st")
 )
 
-func DownloadAndExtractPDFText(url string, maxChars int) (string, error) {
-	if maxChars <= 0 {
-		maxChars = 150000
-	}
+var (
+	maxPDFBytes         int64 = 30 << 20
+	pdftotextTimeout          = 60 * time.Second
+	allowPrivateForTest bool  // tests only: disables the SSRF dial guard
+)
 
-	client := &http.Client{Timeout: 35 * time.Second}
+// blockedIP reports addresses the downloader must never connect to.
+func blockedIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast()
+}
+
+// ssrfControl runs at dial time on the resolved address, so it also covers
+// redirects and DNS rebinding.
+func ssrfControl(network, address string, _ syscall.RawConn) error {
+	if allowPrivateForTest {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || blockedIP(ip) {
+		return fmt.Errorf("blocked address %q", host)
+	}
+	return nil
+}
+
+func newClient() *http.Client {
+	d := &net.Dialer{Timeout: 10 * time.Second, Control: ssrfControl}
+	return &http.Client{
+		Timeout: 35 * time.Second,
+		Transport: &http.Transport{
+			Proxy:       nil, // a proxy would bypass the dial guard
+			DialContext: d.DialContext,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			return checkScheme(req.URL.Scheme)
+		},
+	}
+}
+
+func checkScheme(s string) error {
+	if s != "http" && s != "https" {
+		return fmt.Errorf("unsupported URL scheme %q", s)
+	}
+	return nil
+}
+
+// truncateRunes cuts s to at most n runes (n < 0: unlimited).
+func truncateRunes(s string, n int) string {
+	if n < 0 {
+		return s
+	}
+	if len(s) <= n { // bytes >= runes
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+func clean(s string, maxChars int) string {
+	return truncateRunes(ligatures.Replace(strings.ToValidUTF8(s, "")), maxChars)
+}
+
+// DownloadAndExtractPDFText downloads a PDF (http/https only, max 30MB, private
+// addresses blocked) and returns its text. maxChars: -1 unlimited, 0..n
+// truncates to n runes, < -1 is an error.
+func DownloadAndExtractPDFText(url string, maxChars int) (string, error) {
+	if maxChars < -1 {
+		return "", fmt.Errorf("invalid maxChars %d", maxChars)
+	}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "VerifiSci/1.0 (https://github.com/hossam1522/VerifiSci; mailto:verifisci@example.com)")
+	if err := checkScheme(req.URL.Scheme); err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", client.DefaultUserAgent)
 
-	resp, err := client.Do(req)
+	resp, err := newClient().Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -53,34 +140,51 @@ func DownloadAndExtractPDFText(url string, maxChars int) (string, error) {
 		return "", fmt.Errorf("PDF download returned status %d", resp.StatusCode)
 	}
 
-	pdfData, err := io.ReadAll(resp.Body)
+	pdfData, err := io.ReadAll(io.LimitReader(resp.Body, maxPDFBytes+1))
 	if err != nil {
 		return "", err
 	}
+	if int64(len(pdfData)) > maxPDFBytes {
+		return "", fmt.Errorf("PDF exceeds %d bytes limit", maxPDFBytes)
+	}
+	return extractText(pdfData, maxChars)
+}
 
-	// Method 1: Try pdftotext CLI if installed on the system (very accurate font spacing)
-	if pdftotextPath, err := exec.LookPath("pdftotext"); err == nil {
-		tmpFile, err := os.CreateTemp("", "verifisci-*.pdf")
-		if err == nil {
-			tmpName := tmpFile.Name()
-			_, _ = tmpFile.Write(pdfData)
-			_ = tmpFile.Close()
-			defer os.Remove(tmpName)
-
-			cmd := exec.Command(pdftotextPath, "-l", "50", tmpName, "-")
-			var out bytes.Buffer
-			cmd.Stdout = &out
-			if cmd.Run() == nil && out.Len() > 0 {
-				res := out.String()
-				if len(res) > maxChars {
-					res = res[:maxChars]
+func extractText(pdfData []byte, maxChars int) (string, error) {
+	// Method 1: pdftotext CLI (poppler-utils), the most accurate.
+	if p, err := exec.LookPath("pdftotext"); err == nil {
+		if tmp, err := os.CreateTemp("", "verifisci-*.pdf"); err == nil {
+			defer os.Remove(tmp.Name())
+			_, werr := tmp.Write(pdfData)
+			_ = tmp.Close()
+			if werr == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), pdftotextTimeout)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, p, "-l", "50", tmp.Name(), "-")
+				var out bytes.Buffer
+				cmd.Stdout = &out
+				if cmd.Run() == nil && out.Len() > 0 {
+					return clean(out.String(), maxChars), nil
 				}
-				return res, nil
 			}
 		}
 	}
 
-	// Method 2: Pure Go PDF extractor using github.com/ledongthuc/pdf
+	// Method 2: pure Go.
+	text, err := goExtract(pdfData, maxChars)
+	if err != nil {
+		return "", err
+	}
+	return clean(text, maxChars), nil
+}
+
+// goExtract parses with ledongthuc/pdf, converting parser panics to errors.
+func goExtract(pdfData []byte, maxChars int) (text string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			text, err = "", fmt.Errorf("PDF parse panic: %v", r)
+		}
+	}()
 	reader, err := pdf.NewReader(bytes.NewReader(pdfData), int64(len(pdfData)))
 	if err != nil {
 		return "", err
@@ -91,16 +195,13 @@ func DownloadAndExtractPDFText(url string, maxChars int) (string, error) {
 	if numPages > 50 {
 		numPages = 50
 	}
-
 	for pageNum := 1; pageNum <= numPages; pageNum++ {
 		p := reader.Page(pageNum)
 		if p.V.IsNull() {
 			continue
 		}
-
-		// Try row-based extraction to preserve whitespace
-		rows, err := p.GetTextByRow()
-		if err == nil && len(rows) > 0 {
+		rows, rerr := p.GetTextByRow()
+		if rerr == nil && len(rows) > 0 {
 			for _, row := range rows {
 				var line strings.Builder
 				for _, word := range row.Content {
@@ -110,25 +211,15 @@ func DownloadAndExtractPDFText(url string, maxChars int) (string, error) {
 				sb.WriteString(strings.TrimSpace(line.String()))
 				sb.WriteString("\n")
 			}
-		} else {
-			// Fallback to page plain text
-			text, err := p.GetPlainText(nil)
-			if err == nil {
-				sb.WriteString(text)
-			}
+		} else if t, perr := p.GetPlainText(nil); perr == nil {
+			sb.WriteString(t)
 		}
-
 		sb.WriteString("\n\n")
-		if sb.Len() > maxChars {
+		if maxChars >= 0 && sb.Len() > maxChars*4 { // ligature replace only shrinks/grows slightly; slack for UTF-8
 			break
 		}
 	}
-
-	text := sb.String()
-	if len(text) > maxChars {
-		text = text[:maxChars]
-	}
-	return text, nil
+	return sb.String(), nil
 }
 
 func ExtractSection(text string, sectionNames []string, maxChars int) string {

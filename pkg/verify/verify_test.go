@@ -84,7 +84,7 @@ func TestVerifyRefsAndIdentifierAutoDetect(t *testing.T) {
 				ArXivID: "1706.03762",
 			}, nil
 		default:
-			return nil, fmt.Errorf("could not find paper with %s: %s", idType, id)
+			return nil, fmt.Errorf("could not find paper with %s: %s: %w", idType, id, models.ErrNotFound)
 		}
 	}
 
@@ -146,11 +146,11 @@ func TestVerifyBibEntries(t *testing.T) {
 		if id == "10.1038/nature14539" {
 			return &models.Paper{Title: "Deep learning", Year: "2015", DOI: id}, nil
 		}
-		return nil, fmt.Errorf("not found")
+		return nil, models.ErrNotFound
 	}
 
 	report := VerifyBibEntries(entries, getter)
-	if report.Total != 2 || report.Found != 1 || report.NotFound != 1 {
+	if report.Total != 2 || report.Found != 1 || report.Invalid != 1 {
 		t.Fatalf("unexpected bib report counts: %+v", report)
 	}
 	if !report.Results[0].Found {

@@ -1,48 +1,75 @@
 ---
 name: verifisci
-description: Search, read, cite, and verify academic papers without hallucinating references. Use when asked to find references or literature, read a paper or arXiv/DOI link, generate BibTeX/APA/MLA citations, or verify citations in text or a .bib file.
+description: Search, read, cite, and verify academic papers without hallucinating references. Use when asked to find references or literature, read a paper or arXiv/DOI link, generate BibTeX/APA/MLA citations, or check citations in text or a .bib file.
 ---
 
 # VerifiSci Academic Research Skill
 
-Use `verifisci` to ground every academic claim and bibliography entry in real, verified metadata and paper text rather than model memory.
+Use `verifisci` (CLI) or its MCP tools to ground every bibliography entry in real metadata and paper text,
+never in model memory.
 
-## Prerequisites
+## Setup
 
-- `verifisci` binary available on `PATH` (install via `go install github.com/hossam1522/VerifiSci@latest` or pre-compiled release binary).
-- Optional: `SEMANTIC_SCHOLAR_API_KEY` environment variable (or `--semantic-key`) to include Semantic Scholar in searches and lookups.
-- Supported sources: `openalex` (default), `crossref`, `arxiv`, `semantic` (when key is set), and `all`.
+- Install the skill: `npx skills add hossam1522/VerifiSci`
+- Install the binary (any one):
+  - `curl -fsSL https://raw.githubusercontent.com/hossam1522/VerifiSci/main/install.sh | sh` (Linux/macOS; verifies the SHA-256 checksum)
+  - `go install github.com/hossam1522/VerifiSci/cmd/verifisci@latest`
+  - Release archives: `https://github.com/hossam1522/VerifiSci/releases/latest/download/verifisci-<os>-<arch>.tar.gz` (Windows: `.zip`)
+- Register the MCP server (optional; CLI works without it). Put the key in `env`, never in `args`:
 
-## Standard Workflow
+```json
+{
+  "mcpServers": {
+    "verifisci": {
+      "command": "verifisci",
+      "args": ["mcp"],
+      "env": { "SEMANTIC_SCHOLAR_API_KEY": "optional_key" }
+    }
+  }
+}
+```
 
-1. **Search for candidate papers**
-   - MCP: `search_papers` with `query`, `limit`, and optional `source` / `year_from` / `year_to` / `sort`.
-   - CLI: `verifisci search "<query>" --limit 10`
-2. **Read before citing (save context tokens)**
-   - Start with metadata, abstract, and conclusions only (`include_full_text: false` in MCP, or `--no-full-text` / `--summary` in CLI).
-   - Pull full PDF text only when specific methods, numbers, or tables are needed.
-3. **Generate exact citations**
-   - MCP: `cite_paper` with `identifier`, `type`, and `format` (`bibtex`, `apa`, or `mla`).
-   - CLI: `verifisci cite <identifier> --type <DOI|ARXIV|URL> --format <bibtex|apa|mla>`
-4. **Verify every reference before finishing**
-   - MCP: `verify_citations` with `references` (up to 25 DOIs, arXiv IDs, or URLs).
-   - CLI: `verifisci verify <ref1> <ref2> ...` or `verifisci verify --bib references.bib`
-   - Note: Verification confirms that a reference **exists** in academic databases; read the abstract/text to confirm it supports your claim.
+- Optional `SEMANTIC_SCHOLAR_API_KEY`: adds the `semantic` source and enables `CORPUSID` and arbitrary-URL lookups.
+  Everything else (OpenAlex, Crossref, arXiv, DOI, arXiv ID, PMID) works without a key.
+- Optional `pdftotext` (poppler-utils) gives much cleaner PDF text for `read`.
 
-## MCP Tools & CLI Equivalents
+## Workflow
 
-| Goal | MCP Tool | CLI Command |
-|------|----------|-------------|
-| Search papers | `search_papers` | `verifisci search "<query>" [--source openalex\|crossref\|arxiv\|semantic\|all] [--limit 10]` |
-| Get paper metadata | `get_paper` | `verifisci get <identifier> [--type DOI\|ARXIV\|URL\|PMID\|CORPUSID]` |
-| Read abstract/conclusions/PDF | `read_paper` | `verifisci read <identifier> [--no-full-text \| --abstract-only \| --conclusions-only]` |
-| Format citation | `cite_paper` | `verifisci cite <identifier> [--format bibtex\|apa\|mla]` |
-| Verify references exist | `verify_citations` | `verifisci verify <ref...> \| --bib <file.bib> \| --doi-file <file.txt>` |
+1. **Search** for candidates.
+   MCP `search_papers {query, limit, source, year_from, year_to, sort}` · CLI `verifisci search "<query>" --limit 10`
+2. **Read summary first** (metadata, abstract, conclusions) to check the paper says what you need.
+   MCP `read_paper {identifier, include_full_text: false}` · CLI `verifisci read <id> --summary --text`.
+   Pull full text (`max_chars`, `--max-chars`) only for specific methods, numbers or quotes.
+3. **Cite from metadata**, never by hand.
+   MCP `cite_paper {identifiers: [...], format}` · CLI `verifisci cite <id1> <id2> --format bibtex`
+   or a whole result list at once: `verifisci search "<query>" --format bibtex` (MCP `format: "bibtex"`). BibTeX keys come out unique.
+4. **Verify before delivering**, including metadata:
+   - `.bib`: `verifisci verify --bib refs.bib --lint` (offline: duplicates, missing fields, bad DOIs), then
+     `verifisci verify --bib refs.bib` (existence + title/first author/year). MCP: `lint_bib {bib}`, `verify_citations {bib}`.
+   - Inline refs: `verifisci verify --check-metadata "DOI|Title|Year|FirstAuthorSurname" ...`
+     (MCP `verify_citations {references, check_metadata: true}`). Plain `verify <id>` checks existence only.
+
+## Reading results
+
+| `status` | CLI exit | What it means | What you must do |
+|---|---|---|---|
+| `found` | 0 (all found) | exists; supplied metadata matches | may cite |
+| `not_found` | 1 | definitively no such record | remove it or find the correct identifier via `search`; never keep it |
+| `mismatch` | 1 | exists but title/author/year differ (`mismatches` lists expected vs got) | fix the entry from the real metadata (`cite`), or you cited the wrong paper |
+| `invalid` | 1 | unusable input (broken BibTeX entry, entry without DOI/arXiv/URL, empty ref) | fix the syntax and re-verify |
+| `unknown` | 2 (if nothing worse) | lookup **failed** (network, rate limit, missing key): proves nothing | retry later or use another identifier/source; do **not** delete the reference and do **not** call it fake; tell the user it is unverified |
+
+The same split applies elsewhere: `get`/`cite` exit 1 = not found, 2 = lookup failed; `search` exit 2 (MCP `isError`)
+= every source failed, so zero results mean nothing. Per-source failures appear in the `errors` field of search results.
+MCP tool errors say "not found" (definitive) or "lookup failed" (retry).
 
 ## Guardrails
 
-- **Never invent identifiers or metadata:** Never fabricate DOIs, arXiv IDs, author lists, years, venues, or BibTeX keys from memory.
-- **Only cite `FOUND` results:** Every reference included in a response, paper, or `.bib` file must pass `verify_citations` / `verifisci verify`. Remove or flag any `NOT FOUND` entry.
-- **Prefer summary reads first:** Use `include_full_text: false` (MCP) or `--no-full-text` (CLI) before requesting full PDF text to avoid flooding the context window.
-- **Respect `verify` exit codes:** `verifisci verify` exits `0` only when all references are found and `1` if any reference is missing or invalid. Treat exit code `1` as a blocking failure to fix before delivering citations.
-- **Distinguish existence from claim support:** `verify` checks whether a paper exists in OpenAlex/Crossref/arXiv/Semantic Scholar; it does not check whether the paper supports the user's statement—use `read_paper` / `verifisci read` for that.
+- **Never invent** DOIs, arXiv IDs, authors, years, venues or BibTeX entries. Generate them with `cite` / `search --format bibtex`.
+- **Only cite `found` references.** Anything else is fixed, re-verified, or explicitly flagged to the user as unverified.
+- **`unknown` is not `not_found`:** retry or fix the lookup; never drop a reference only because a lookup failed.
+- **Existence is not support:** `verify` proves a paper exists (and matches the metadata you gave), not that it
+  supports your claim. Confirm support by reading the abstract/conclusions/text with `read`.
+- **Check metadata, not just IDs:** a real DOI attached to a wrong title/author/year is a fabricated citation.
+  Use `--check-metadata` or `--bib`, never bare existence checks, before delivering a bibliography.
+- **Save context:** read with `--summary` / `include_full_text: false` before requesting full text.

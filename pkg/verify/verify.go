@@ -1,7 +1,9 @@
 package verify
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -19,22 +21,49 @@ const (
 // PaperGetter fetches paper metadata for an already-resolved identifier and type.
 type PaperGetter func(identifier, idType string) (*models.Paper, error)
 
+// Status values for RefResult.Status.
+const (
+	StatusFound    = "found"
+	StatusNotFound = "not_found"
+	StatusMismatch = "mismatch"
+	StatusUnknown  = "unknown"
+	StatusInvalid  = "invalid"
+)
+
+// FieldMismatch describes one metadata field that differs from the source record.
+type FieldMismatch struct {
+	Field    string `json:"field"`
+	Expected string `json:"expected"`
+	Got      string `json:"got"`
+}
+
 // RefResult represents the verification outcome for a single reference.
+// Status is one of found, not_found, mismatch, unknown (lookup failed; Error holds the
+// cause) or invalid (unparseable input). Found is true only for status "found".
 type RefResult struct {
-	Input        string        `json:"input"`
-	ResolvedID   string        `json:"resolved_id"`
-	ResolvedType string        `json:"resolved_type"`
-	Found        bool          `json:"found"`
-	Paper        *models.Paper `json:"paper"`
-	Error        *string       `json:"error"`
+	Input        string          `json:"input"`
+	ResolvedID   string          `json:"resolved_id"`
+	ResolvedType string          `json:"resolved_type"`
+	Found        bool            `json:"found"`
+	Paper        *models.Paper   `json:"paper"`
+	Error        *string         `json:"error"`
+	Status       string          `json:"status"`
+	Mismatches   []FieldMismatch `json:"mismatches,omitempty"`
 }
 
 // Report aggregates verification results across all checked references.
+// Total == Found + NotFound + Mismatch + Unknown + Invalid; each count is exclusive
+// (NotFound counts only definitive "does not exist" answers).
 type Report struct {
 	Total    int         `json:"total"`
 	Found    int         `json:"found"`
 	NotFound int         `json:"not_found"`
+	Unknown  int         `json:"unknown"`
+	Mismatch int         `json:"mismatch"`
+	Invalid  int         `json:"invalid"`
 	Results  []RefResult `json:"results"`
+	// Warnings carries non-fatal parse cross-check notes (additive; omitted when empty).
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // BibEntry represents a parsed entry from a BibTeX document.
@@ -43,41 +72,100 @@ type BibEntry struct {
 	Type       string
 	Identifier string
 	Error      string
+	// ParseError is set when the entry itself is structurally broken (unterminated, ...).
+	ParseError string
+	// Raw (LaTeX-bearing) metadata fields, empty when absent.
+	Title  string
+	Author string
+	Year   string
 }
 
-// VerifyRefs resolves and verifies each reference string using getter.
+// Options tunes VerifyRefsWithOptions.
+type Options struct {
+	// CheckMetadata makes positional refs accept "id|title|year|first author".
+	CheckMetadata bool
+}
+
+// ExitCode maps a report to a CI exit code: 1 if any result is not_found, mismatch or
+// invalid (a definite failure beats an inconclusive one); else 2 if any is unknown
+// (lookup failed, nothing proven); else 0.
+func ExitCode(r Report) int {
+	if r.NotFound+r.Mismatch+r.Invalid > 0 || r.Total > r.Found+r.Unknown {
+		return 1
+	}
+	if r.Unknown > 0 {
+		return 2
+	}
+	return 0
+}
+
+func (r *Report) add(res RefResult) {
+	switch res.Status {
+	case StatusFound:
+		r.Found++
+	case StatusMismatch:
+		r.Mismatch++
+	case StatusUnknown:
+		r.Unknown++
+	case StatusInvalid:
+		r.Invalid++
+	default:
+		r.NotFound++
+	}
+	r.Results = append(r.Results, res)
+}
+
+// VerifyRefs resolves and verifies each reference string using getter (existence only).
 // It never aborts early on individual reference failures.
 func VerifyRefs(refs []string, getter PaperGetter) Report {
-	report := Report{
-		Total:   len(refs),
-		Results: make([]RefResult, 0, len(refs)),
-	}
+	return VerifyRefsWithOptions(refs, getter, Options{})
+}
 
+// VerifyRefsWithOptions is VerifyRefs plus options. Without CheckMetadata positional refs
+// are existence-only and used verbatim. With it, a ref may be
+// "id|title|year|first author" (all but id optional, empty parts skipped), and any
+// supplied field that disagrees with the record yields status "mismatch".
+func VerifyRefsWithOptions(refs []string, getter PaperGetter, opts Options) Report {
+	report := Report{Total: len(refs), Results: make([]RefResult, 0, len(refs))}
 	for _, ref := range refs {
-		res := verifyOne(ref, getter)
-		if res.Found {
-			report.Found++
-		} else {
-			report.NotFound++
+		id, exp := ref, (*Expected)(nil)
+		if opts.CheckMetadata {
+			id, exp = splitRef(ref)
 		}
-		report.Results = append(report.Results, res)
+		res := verifyOne(id, getter, exp)
+		res.Input = ref
+		report.add(res)
 	}
-
 	return report
 }
 
-// VerifyBibEntries verifies parsed BibTeX entries using getter.
-// Entries that lacked any extractable identifier become failed RefResults without panicking.
-func VerifyBibEntries(entries []BibEntry, getter PaperGetter) Report {
-	report := Report{
-		Total:   len(entries),
-		Results: make([]RefResult, 0, len(entries)),
+func splitRef(ref string) (string, *Expected) {
+	parts := strings.Split(ref, "|")
+	get := func(i int) string {
+		if i < len(parts) {
+			return strings.TrimSpace(parts[i])
+		}
+		return ""
 	}
+	e := &Expected{Title: get(1), Year: get(2)}
+	if a := get(3); a != "" {
+		e.Authors = []string{a}
+	}
+	return get(0), e
+}
 
+// VerifyBibEntries verifies parsed BibTeX entries using getter. Metadata present in an
+// entry (title, first author, year) is always checked against the record.
+// Broken or identifier-less entries become "invalid" results without panicking.
+func VerifyBibEntries(entries []BibEntry, getter PaperGetter) Report {
+	report := Report{Total: len(entries), Results: make([]RefResult, 0, len(entries))}
 	for _, entry := range entries {
 		var res RefResult
-		if entry.Error != "" || strings.TrimSpace(entry.Identifier) == "" {
-			errMsg := entry.Error
+		if entry.ParseError != "" || entry.Error != "" || strings.TrimSpace(entry.Identifier) == "" {
+			errMsg := entry.ParseError
+			if errMsg == "" {
+				errMsg = entry.Error
+			}
 			if errMsg == "" {
 				errMsg = "no DOI or arXiv identifier found in BibTeX entry"
 			}
@@ -85,85 +173,84 @@ func VerifyBibEntries(entries []BibEntry, getter PaperGetter) Report {
 			if input == "" {
 				input = "@" + entry.Type
 			}
-			res = RefResult{
-				Input: input,
-				Found: false,
-				Error: &errMsg,
+			res = RefResult{Input: input, Error: &errMsg, Status: StatusInvalid}
+		} else {
+			exp := &Expected{Title: entry.Title, Year: entry.Year}
+			if a := strings.TrimSpace(entry.Author); a != "" {
+				exp.Authors = splitAuthors(a)
 			}
-		} else {
-			res = verifyOne(entry.Identifier, getter)
+			res = verifyOne(entry.Identifier, getter, exp)
 		}
-
-		if res.Found {
-			report.Found++
-		} else {
-			report.NotFound++
-		}
-		report.Results = append(report.Results, res)
+		report.add(res)
 	}
-
 	return report
 }
 
-func verifyOne(ref string, getter PaperGetter) RefResult {
+func verifyOne(ref string, getter PaperGetter, exp *Expected) RefResult {
+	fail := func(status, msg string, r RefResult) RefResult {
+		r.Status, r.Error = status, &msg
+		return r
+	}
 	trimmed := strings.TrimSpace(ref)
 	if trimmed == "" {
-		errMsg := "empty reference"
-		return RefResult{
-			Input: ref,
-			Found: false,
-			Error: &errMsg,
-		}
+		return fail(StatusInvalid, "empty reference", RefResult{Input: ref})
 	}
 
 	resolvedID, resolvedType := sources.ExtractIdentifierInfo(trimmed, "")
+	base := RefResult{Input: ref, ResolvedID: resolvedID, ResolvedType: resolvedType}
 	if getter == nil {
-		errMsg := "no paper getter configured"
-		return RefResult{
-			Input:        ref,
-			ResolvedID:   resolvedID,
-			ResolvedType: resolvedType,
-			Found:        false,
-			Error:        &errMsg,
-		}
+		return fail(StatusUnknown, "no paper getter configured", base)
 	}
 
 	paper, err := getter(resolvedID, resolvedType)
+	if err != nil && !errors.Is(err, models.ErrNotFound) {
+		return fail(StatusUnknown, err.Error(), base)
+	}
 	if err != nil || paper == nil {
-		errMsg := "paper not found"
+		msg := "paper not found"
 		if err != nil {
-			errMsg = err.Error()
+			msg = err.Error()
 		}
-		return RefResult{
-			Input:        ref,
-			ResolvedID:   resolvedID,
-			ResolvedType: resolvedType,
-			Found:        false,
-			Paper:        nil,
-			Error:        &errMsg,
-		}
+		return fail(StatusNotFound, msg, base)
 	}
 
-	return RefResult{
-		Input:        ref,
-		ResolvedID:   resolvedID,
-		ResolvedType: resolvedType,
-		Found:        true,
-		Paper:        paper,
-		Error:        nil,
+	base.Paper = paper
+	if exp != nil {
+		if mm := CompareMetadata(*exp, paper); len(mm) > 0 {
+			names := make([]string, len(mm))
+			for i, m := range mm {
+				names[i] = m.Field
+			}
+			base.Mismatches = mm
+			return fail(StatusMismatch, "metadata mismatch: "+strings.Join(names, ", "), base)
+		}
 	}
+	base.Found, base.Status = true, StatusFound
+	return base
 }
 
-// ParseDOIFile parses a newline-delimited list of references/DOIs,
-// skipping blank lines and # comments.
+var (
+	// DOIs cannot contain whitespace, so " #" safely starts a comment.
+	bulletRe = regexp.MustCompile(`^[-*]\s+`)
+)
+
+// ParseDOIFile parses a newline-delimited list of references/DOIs. It skips blank lines
+// and # comments, strips leading "- "/"* " bullets and inline " # comment" (a '#'
+// at line start or preceded by whitespace; '#' inside a DOI is kept).
+// Limitation: in "id|title" lines a " #" inside the title is also treated as a comment.
 func ParseDOIFile(text string) []string {
 	var refs []string
 	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+		line = bulletRe.ReplaceAllString(strings.TrimSpace(line), "")
+		for i := 0; i < len(line); i++ {
+			if line[i] == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+				line = line[:i]
+				break
+			}
 		}
-		refs = append(refs, trimmed)
+		if line = strings.TrimSpace(line); line != "" {
+			refs = append(refs, line)
+		}
 	}
 	return refs
 }
@@ -171,7 +258,19 @@ func ParseDOIFile(text string) []string {
 // FormatSummary returns a compact text summary of a verification Report.
 func FormatSummary(report Report) string {
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Verified %d reference(s): %d found, %d not found\n", report.Total, report.Found, report.NotFound))
+	sb.WriteString(fmt.Sprintf("Verified %d reference(s): %d found, %d not found", report.Total, report.Found, report.NotFound))
+	for _, c := range []struct {
+		n int
+		s string
+	}{{report.Mismatch, "mismatch"}, {report.Unknown, "unknown"}, {report.Invalid, "invalid"}} {
+		if c.n > 0 {
+			sb.WriteString(fmt.Sprintf(", %d %s", c.n, c.s))
+		}
+	}
+	sb.WriteByte('\n')
+	for _, w := range report.Warnings {
+		sb.WriteString("WARNING " + w + "\n")
+	}
 	for _, r := range report.Results {
 		sb.WriteString(FormatResultLine(r))
 		sb.WriteByte('\n')
@@ -195,12 +294,50 @@ func FormatResultLine(r RefResult) string {
 	if r.Error != nil && *r.Error != "" {
 		errMsg = *r.Error
 	}
-	return fmt.Sprintf("NOT FOUND %s (%s)", r.Input, errMsg)
+	label := "NOT FOUND"
+	switch r.Status {
+	case StatusMismatch:
+		label = "MISMATCH"
+		parts := make([]string, len(r.Mismatches))
+		for i, m := range r.Mismatches {
+			parts[i] = fmt.Sprintf("%s: expected %q, got %q", m.Field, m.Expected, m.Got)
+		}
+		errMsg = strings.Join(parts, "; ")
+	case StatusUnknown:
+		label = "UNKNOWN"
+	case StatusInvalid:
+		label = "INVALID"
+	}
+	return fmt.Sprintf("%s %s (%s)", label, r.Input, errMsg)
+}
+
+var bibStartRe = regexp.MustCompile(`@([A-Za-z]+)\s*[{(]`)
+
+// entryStartAt reports whether text[j:] is, after optional blanks, "@type{" or "@type(".
+func entryStartAt(text string, j int) (int, bool) {
+	for j < len(text) && (text[j] == ' ' || text[j] == '\t') {
+		j++
+	}
+	if j < len(text) && text[j] == '@' {
+		if loc := bibStartRe.FindStringIndex(text[j:]); loc != nil && loc[0] == 0 {
+			return j, true
+		}
+	}
+	return 0, false
 }
 
 // ParseBib extracts entries and their DOI/arXiv identifiers from BibTeX text.
 // Entries lacking any supported identifier are returned with a non-empty Error field.
+// An unterminated entry is closed at the next line starting with "@type{"/"@type("
+// (or EOF) and returned with ParseError set, so later entries are not lost.
 func ParseBib(text string) []BibEntry {
+	entries, _ := ParseBibChecked(text)
+	return entries
+}
+
+// ParseBibChecked is ParseBib plus warnings when the number of parsed entries differs
+// from the number of "@type{" occurrences (comment/string/preamble excluded).
+func ParseBibChecked(text string) ([]BibEntry, []string) {
 	var entries []BibEntry
 	n := len(text)
 	i := 0
@@ -245,11 +382,19 @@ func ParseBib(text string) []BibEntry {
 		bodyStart := i
 		depth := 1
 		inQuote := false
+		unterminated := false
 		for i < n && depth > 0 {
 			ch := text[i]
 			if ch == '\\' && i+1 < n {
 				i += 2
 				continue
+			}
+			if ch == '\n' {
+				if j, ok := entryStartAt(text, i+1); ok {
+					i = j
+					unterminated = true
+					break
+				}
 			}
 			if ch == '"' && depth == 1 {
 				inQuote = !inQuote
@@ -268,8 +413,11 @@ func ParseBib(text string) []BibEntry {
 			}
 			i++
 		}
-		body := text[bodyStart:i]
-		if i < n && text[i] == closeDelim {
+		if i >= n && depth > 0 {
+			unterminated = true
+		}
+		body := text[bodyStart:min(i, n)]
+		if !unterminated && i < n && text[i] == closeDelim {
 			i++
 		}
 
@@ -277,10 +425,63 @@ func ParseBib(text string) []BibEntry {
 			continue
 		}
 
-		entries = append(entries, parseBibEntry(entryType, body))
+		e := parseBibEntry(entryType, body)
+		if unterminated {
+			e.Identifier = ""
+			e.ParseError = fmt.Sprintf("unterminated BibTeX entry %q (unbalanced braces/quotes)", e.Key)
+			e.Error = e.ParseError
+		}
+		entries = append(entries, e)
 	}
 
-	return entries
+	want := 0
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "%") {
+			continue
+		}
+		for _, m := range bibStartRe.FindAllStringSubmatch(line, -1) {
+			switch strings.ToLower(m[1]) {
+			case "comment", "preamble", "string":
+			default:
+				want++
+			}
+		}
+	}
+	var warnings []string
+	if want != len(entries) {
+		warnings = append(warnings, fmt.Sprintf("found %d '@type{' occurrences but parsed %d entries; some entries may have been dropped or merged", want, len(entries)))
+	}
+	return entries, warnings
+}
+
+var bibUnescape = strings.NewReplacer(`\_`, "_", `\&`, "&", `\%`, "%", `\#`, "#")
+
+var doiPrefixRe = regexp.MustCompile(`(?i)^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)`)
+
+// unwrapBibIdent strips wrappers (outer braces/quotes, \url{}) and BibTeX escapes.
+func unwrapBibIdent(s string) string {
+	s = strings.TrimSpace(s)
+	for {
+		t := s
+		if strings.HasPrefix(t, `\url{`) && strings.HasSuffix(t, "}") {
+			t = t[5 : len(t)-1]
+		}
+		if len(t) >= 2 && ((t[0] == '{' && t[len(t)-1] == '}') || (t[0] == '"' && t[len(t)-1] == '"')) {
+			t = t[1 : len(t)-1]
+		}
+		t = strings.TrimSpace(t)
+		if t == s {
+			break
+		}
+		s = t
+	}
+	return strings.TrimSpace(bibUnescape.Replace(s))
+}
+
+// cleanIdent strips wrappers (outer braces/quotes, \url{}), BibTeX escapes and
+// doi:/doi.org prefixes. Legit DOI characters are never touched.
+func cleanIdent(s string) string {
+	return strings.TrimSpace(doiPrefixRe.ReplaceAllString(unwrapBibIdent(s), ""))
 }
 
 func parseBibEntry(entryType, body string) BibEntry {
@@ -296,13 +497,19 @@ func parseBibEntry(entryType, body string) BibEntry {
 
 	entry.Key = strings.TrimSpace(body[:commaIdx])
 	fields := parseBibFields(body[commaIdx+1:])
+	entry.Title = strings.TrimSpace(fields["title"])
+	entry.Author = strings.TrimSpace(fields["author"])
+	entry.Year = yearRe.FindString(fields["year"])
+	if entry.Year == "" {
+		entry.Year = yearRe.FindString(fields["date"])
+	}
 
-	if doi := strings.TrimSpace(fields["doi"]); doi != "" {
+	if doi := cleanIdent(fields["doi"]); doi != "" {
 		entry.Identifier = doi
 		return entry
 	}
 
-	if eprint := strings.TrimSpace(fields["eprint"]); eprint != "" {
+	if eprint := cleanIdent(fields["eprint"]); eprint != "" {
 		archive := strings.ToLower(strings.TrimSpace(fields["archiveprefix"]))
 		if archive == "" {
 			archive = strings.ToLower(strings.TrimSpace(fields["eprinttype"]))
@@ -318,10 +525,19 @@ func parseBibEntry(entryType, body string) BibEntry {
 		}
 	}
 
-	if rawURL := strings.TrimSpace(fields["url"]); rawURL != "" {
+	if rawURL := unwrapBibIdent(fields["url"]); rawURL != "" {
 		lowerURL := strings.ToLower(rawURL)
-		if strings.Contains(lowerURL, "doi.org/") || strings.Contains(lowerURL, "arxiv.org/abs/") || strings.Contains(lowerURL, "arxiv.org/pdf/") {
+		if strings.Contains(lowerURL, "arxiv.org/abs/") || strings.Contains(lowerURL, "arxiv.org/pdf/") {
 			entry.Identifier = rawURL
+			return entry
+		}
+		// Keep doi.org URLs intact so ExtractIdentifierInfo drops query/fragment and decodes paths.
+		if strings.Contains(lowerURL, "doi.org/") {
+			entry.Identifier = rawURL
+			return entry
+		}
+		if doi := strings.TrimSpace(doiPrefixRe.ReplaceAllString(rawURL, "")); strings.HasPrefix(strings.ToLower(doi), "10.") {
+			entry.Identifier = doi
 			return entry
 		}
 	}

@@ -1,7 +1,7 @@
 package sources
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
 	"net/url"
 	"sort"
@@ -10,27 +10,29 @@ import (
 	"time"
 
 	"github.com/hossam1522/VerifiSci/pkg/cache"
-	"github.com/hossam1522/VerifiSci/pkg/client"
 	"github.com/hossam1522/VerifiSci/pkg/models"
 )
 
-const openAlexBase = "https://api.openalex.org/works"
+var openAlexBase = "https://api.openalex.org/works"
 
 type openAlexResponse struct {
 	Results []openAlexWork `json:"results"`
 }
 
 type openAlexWork struct {
-	ID                     string                 `json:"id"`
-	DOI                    string                 `json:"doi"`
-	Title                  string                 `json:"title"`
-	PublicationYear        int                    `json:"publication_year"`
-	CitedByCount           int                    `json:"cited_by_count"`
-	Authorships            []openAlexAuthorship   `json:"authorships"`
-	PrimaryLocation        *openAlexLocation      `json:"primary_location"`
-	Biblio                 openAlexBiblio         `json:"biblio"`
-	HostVenue              *openAlexHostVenue     `json:"host_venue"`
-	AbstractInvertedIndex  map[string][]int       `json:"abstract_inverted_index"`
+	ID                    string               `json:"id"`
+	DOI                   string               `json:"doi"`
+	Title                 string               `json:"title"`
+	PublicationYear       int                  `json:"publication_year"`
+	CitedByCount          int                  `json:"cited_by_count"`
+	Authorships           []openAlexAuthorship `json:"authorships"`
+	PrimaryLocation       *openAlexLocation    `json:"primary_location"`
+	Biblio                openAlexBiblio       `json:"biblio"`
+	HostVenue             *openAlexHostVenue   `json:"host_venue"`
+	AbstractInvertedIndex map[string][]int     `json:"abstract_inverted_index"`
+	IDs                   struct {
+		PMID string `json:"pmid"`
+	} `json:"ids"`
 }
 
 type openAlexAuthorship struct {
@@ -85,7 +87,7 @@ func reconstructAbstract(invertedIndex map[string][]int) string {
 }
 
 func parseOpenAlexWork(item openAlexWork) models.Paper {
-	var authors []string
+	authors := []string{}
 	for _, a := range item.Authorships {
 		if a.Author.DisplayName != "" {
 			authors = append(authors, a.Author.DisplayName)
@@ -127,27 +129,31 @@ func parseOpenAlexWork(item openAlexWork) models.Paper {
 	abstract := reconstructAbstract(item.AbstractInvertedIndex)
 
 	return models.Paper{
-		Title:       item.Title,
-		Authors:     authors,
-		Year:        yearStr,
-		DOI:         doi,
-		URL:         paperURL,
-		Venue:       venue,
-		Journal:     venue,
-		Volume:      item.Biblio.Volume,
-		Issue:       item.Biblio.Issue,
-		Pages:       pages,
-		Publisher:   publisher,
-		Citations:   item.CitedByCount,
-		Abstract:    abstract,
-		Source:      "openalex",
-		PDFURL:      pdfURL,
-		BibTeXKey:   models.MakeBibTeXKey(authors, yearStr, item.Title),
-		Type:        "article",
+		Title:     item.Title,
+		Authors:   authors,
+		Year:      yearStr,
+		DOI:       doi,
+		URL:       paperURL,
+		Venue:     venue,
+		Journal:   venue,
+		Volume:    item.Biblio.Volume,
+		Issue:     item.Biblio.Issue,
+		Pages:     pages,
+		Publisher: publisher,
+		Citations: item.CitedByCount,
+		Abstract:  abstract,
+		Source:    "openalex",
+		PDFURL:    pdfURL,
+		BibTeXKey: models.MakeBibTeXKey(authors, yearStr, item.Title),
+		Type:      "article",
 	}
 }
 
 func SearchOpenAlex(query string, limit int, yearFrom string, yearTo string, sortOrder string) ([]models.Paper, error) {
+	return searchOpenAlex(context.Background(), query, limit, yearFrom, yearTo, sortOrder, 3)
+}
+
+func searchOpenAlex(ctx context.Context, query string, limit int, yearFrom string, yearTo string, sortOrder string, retries int) ([]models.Paper, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -186,18 +192,12 @@ func SearchOpenAlex(query string, limit int, yearFrom string, yearTo string, sor
 		params.Set("filter", strings.Join(filterParts, ","))
 	}
 
-	reqURL := fmt.Sprintf("%s?%s", openAlexBase, params.Encode())
-	body, err := client.SafeGet(reqURL, nil, 3)
-	if err != nil {
-		return nil, err
-	}
-
 	var resp openAlexResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
+	if err := fetchJSON(ctx, "openalex", fmt.Sprintf("%s?%s", openAlexBase, params.Encode()), nil, retries, &resp); err != nil {
 		return nil, err
 	}
 
-	var results []models.Paper
+	results := []models.Paper{}
 	for _, item := range resp.Results {
 		results = append(results, parseOpenAlexWork(item))
 	}
@@ -206,29 +206,35 @@ func SearchOpenAlex(query string, limit int, yearFrom string, yearTo string, sor
 	return results, nil
 }
 
-func GetOpenAlexPaper(identifier string) (*models.Paper, error) {
-	cacheK := cache.Key("openalex_paper", identifier)
+// GetOpenAlexPaper looks a work up by DOI. Errors wrap models.ErrNotFound on a
+// definitive miss (404, or the returned DOI differs from the requested one).
+func GetOpenAlexPaper(doi string) (*models.Paper, error) {
+	return getOpenAlexByDOI(context.Background(), doi, 3)
+}
+
+func getOpenAlexByDOI(ctx context.Context, doi string, retries int) (*models.Paper, error) {
+	return getOpenAlexWork(ctx, "doi:"+doi, retries, func(w *openAlexWork) bool { return sameDOI(w.DOI, doi) })
+}
+
+// GetOpenAlexPaperByPMID looks a work up by PubMed ID (keyless).
+func GetOpenAlexPaperByPMID(pmid string) (*models.Paper, error) {
+	return getOpenAlexWork(context.Background(), "pmid:"+pmid, 3, func(w *openAlexWork) bool {
+		return strings.HasSuffix(strings.TrimSuffix(w.IDs.PMID, "/"), "/"+pmid) // ids.pmid is a pubmed URL
+	})
+}
+
+func getOpenAlexWork(ctx context.Context, oaID string, retries int, confirm func(*openAlexWork) bool) (*models.Paper, error) {
+	cacheK := cache.Key("openalex_paper", strings.ToLower(oaID))
 	if cached, ok := cache.Get[models.Paper](cacheK, time.Hour); ok {
 		return cached, nil
 	}
 
-	oaID := identifier
-	if !strings.HasPrefix(oaID, "http") {
-		oaID = "https://doi.org/" + identifier
-	}
-
-	reqURL := fmt.Sprintf("%s/%s", openAlexBase, oaID)
-	body, err := client.SafeGet(reqURL, nil, 3)
-	if err != nil {
-		return nil, err
-	}
-
 	var work openAlexWork
-	if err := json.Unmarshal(body, &work); err != nil {
+	if err := fetchJSON(ctx, "openalex", fmt.Sprintf("%s/%s", openAlexBase, url.PathEscape(oaID)), nil, retries, &work); err != nil {
 		return nil, err
 	}
-	if work.Title == "" {
-		return nil, fmt.Errorf("paper not found")
+	if work.Title == "" || !confirm(&work) {
+		return nil, fmt.Errorf("openalex: no work matching %s: %w", oaID, models.ErrNotFound)
 	}
 
 	paper := parseOpenAlexWork(work)

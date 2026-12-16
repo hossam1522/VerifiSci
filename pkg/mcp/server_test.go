@@ -5,16 +5,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/hossam1522/VerifiSci/pkg/models"
 )
 
 type fakeBackend struct {
+	mu             sync.Mutex // tools/call runs concurrently
 	hasSemanticKey bool
 	lastSources    []string
 	searchErr      error
+	searchRes      *models.SearchResult    // returned instead of the default result when set
+	getHook        func(identifier string) // runs first in GetPaper (may block or panic)
 }
 
 func (f *fakeBackend) HasSemanticKey() bool {
@@ -22,9 +27,11 @@ func (f *fakeBackend) HasSemanticKey() bool {
 }
 
 func (f *fakeBackend) Search(query string, limit int, yearFrom, yearTo, sortOrder string, sourcesList []string) (*models.SearchResult, error) {
+	f.mu.Lock()
 	f.lastSources = append([]string(nil), sourcesList...)
-	if f.searchErr != nil {
-		return nil, f.searchErr
+	f.mu.Unlock()
+	if f.searchRes != nil || f.searchErr != nil {
+		return f.searchRes, f.searchErr
 	}
 	return &models.SearchResult{
 		Query:        query,
@@ -43,6 +50,12 @@ func (f *fakeBackend) Search(query string, limit int, yearFrom, yearTo, sortOrde
 }
 
 func (f *fakeBackend) GetPaper(identifier, idType string) (*models.Paper, error) {
+	if f.getHook != nil {
+		f.getHook(identifier)
+	}
+	if identifier == "fail" {
+		return nil, fmt.Errorf("openalex: HTTP 503")
+	}
 	if identifier == "10.1038/nature14539" {
 		return &models.Paper{
 			Title:   "Deep learning",
@@ -65,7 +78,7 @@ func (f *fakeBackend) GetPaper(identifier, idType string) (*models.Paper, error)
 			Source:  "arxiv",
 		}, nil
 	}
-	return nil, fmt.Errorf("paper not found: %s", identifier)
+	return nil, fmt.Errorf("paper %s: %w", identifier, models.ErrNotFound)
 }
 
 func (f *fakeBackend) ReadPaper(identifier, idType string, maxChars int, includeFullText bool) (*models.ReadResult, error) {
@@ -93,8 +106,15 @@ func runLines(t *testing.T, backend Backend, input string) []map[string]any {
 	if err := srv.Serve(); err != nil {
 		t.Fatalf("Serve failed: %v", err)
 	}
+	return parseResponses(t, out.String())
+}
+
+// parseResponses decodes output lines ordered by numeric id (null ids first): tools/call
+// responses are concurrent, so arrival order is not deterministic.
+func parseResponses(t *testing.T, output string) []map[string]any {
+	t.Helper()
 	var responses []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
 		if line == "" {
 			continue
 		}
@@ -104,7 +124,22 @@ func runLines(t *testing.T, backend Backend, input string) []map[string]any {
 		}
 		responses = append(responses, m)
 	}
+	idOf := func(m map[string]any) float64 {
+		if f, ok := m["id"].(float64); ok {
+			return f
+		}
+		return -1
+	}
+	sort.SliceStable(responses, func(i, j int) bool { return idOf(responses[i]) < idOf(responses[j]) })
 	return responses
+}
+
+const initModern = `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`
+
+// runModern negotiates 2025-06-18 first (structuredContent enabled) and drops that reply.
+func runModern(t *testing.T, backend Backend, input string) []map[string]any {
+	t.Helper()
+	return runLines(t, backend, initModern+"\n"+input)[1:]
 }
 
 func TestInitializePingAndToolsList(t *testing.T) {
@@ -144,8 +179,8 @@ func TestInitializePingAndToolsList(t *testing.T) {
 	// 3. tools/list
 	listRes := resps[2]["result"].(map[string]any)
 	tools := listRes["tools"].([]any)
-	if len(tools) != 5 {
-		t.Fatalf("expected 5 tools, got %d", len(tools))
+	if len(tools) != 6 {
+		t.Fatalf("expected 6 tools, got %d", len(tools))
 	}
 
 	gotTools := map[string]map[string]any{}
@@ -154,7 +189,7 @@ func TestInitializePingAndToolsList(t *testing.T) {
 		gotTools[tool["name"].(string)] = tool
 	}
 
-	expectedNames := []string{"search_papers", "get_paper", "read_paper", "cite_paper", "verify_citations"}
+	expectedNames := []string{"search_papers", "get_paper", "read_paper", "cite_paper", "verify_citations", "lint_bib"}
 	for _, name := range expectedNames {
 		if _, ok := gotTools[name]; !ok {
 			t.Fatalf("missing tool %q", name)
@@ -171,8 +206,10 @@ func TestInitializePingAndToolsList(t *testing.T) {
 	checkRequired("search_papers", []any{"query"})
 	checkRequired("get_paper", []any{"identifier"})
 	checkRequired("read_paper", []any{"identifier"})
-	checkRequired("cite_paper", []any{"identifier"})
-	checkRequired("verify_citations", []any{"references"})
+	checkRequired("lint_bib", []any{"bib"})
+	if _, ok := gotTools["search_papers"]["outputSchema"]; ok {
+		t.Error("legacy protocol must not advertise outputSchema")
+	}
 
 	checkEnum := func(toolName, prop string, want []any) {
 		schema := gotTools[toolName]["inputSchema"].(map[string]any)
@@ -219,7 +256,7 @@ func TestErrorsAndRecovery(t *testing.T) {
 func TestToolsCallAllFiveTools(t *testing.T) {
 	// Test search_papers "all" expansion without and with semantic key
 	fbNoKey := &fakeBackend{hasSemanticKey: false}
-	resps := runLines(t, fbNoKey, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_papers","arguments":{"query":"attention","source":"all"}}}`+"\n")
+	resps := runModern(t, fbNoKey, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_papers","arguments":{"query":"attention","source":"all"}}}`+"\n")
 	if !reflect.DeepEqual(fbNoKey.lastSources, []string{"openalex", "crossref", "arxiv"}) {
 		t.Errorf("all without key = %v", fbNoKey.lastSources)
 	}
@@ -253,7 +290,7 @@ func TestToolsCallAllFiveTools(t *testing.T) {
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"verify_citations","arguments":{"references":["10.1038/nature14539","https://arxiv.org/abs/1706.03762","10.9999/bad"]}}}`,
 	}, "\n") + "\n"
 
-	resps = runLines(t, &fakeBackend{}, input)
+	resps = runModern(t, &fakeBackend{}, input)
 	if len(resps) != 5 {
 		t.Fatalf("expected 5 responses, got %d", len(resps))
 	}

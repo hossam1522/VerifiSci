@@ -1,6 +1,9 @@
 package pdf
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -62,5 +65,46 @@ func TestExtractSectionGarbledExit(t *testing.T) {
 	}
 	if strings.Contains(section, "Vaswani et al.") || strings.Contains(section, "We thank our colleagues") {
 		t.Errorf("ExtractSection() did not cut at garbled acknowledgements. Got:\n%s", section)
+	}
+}
+
+func TestTruncateAndLigatures(t *testing.T) {
+	if got := clean("ﬁnal ﬂow ﬃ", -1); got != "final flow ffi" {
+		t.Errorf("got %q", got)
+	}
+	if got := truncateRunes("héllo", 2); got != "hé" {
+		t.Errorf("got %q", got)
+	}
+	if got := truncateRunes("日本語", 0); got != "" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestDownloadGuards(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 2000))
+	}))
+	defer srv.Close()
+
+	if _, err := DownloadAndExtractPDFText(srv.URL, 10); err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Errorf("loopback should be blocked, got %v", err)
+	}
+	if _, err := DownloadAndExtractPDFText("file:///etc/passwd", 10); err == nil {
+		t.Error("file scheme should fail")
+	}
+	if _, err := DownloadAndExtractPDFText(srv.URL, -2); err == nil {
+		t.Error("maxChars < -1 should fail")
+	}
+
+	allowPrivateForTest = true
+	oldMax := maxPDFBytes
+	defer func() { allowPrivateForTest = false; maxPDFBytes = oldMax }()
+	maxPDFBytes = 1000
+	if _, err := DownloadAndExtractPDFText(srv.URL, 10); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("size cap expected, got %v", err)
+	}
+	maxPDFBytes = oldMax
+	if _, err := DownloadAndExtractPDFText(srv.URL, 10); err == nil { // not a PDF: parse error, not a panic
+		t.Error("garbage should error")
 	}
 }

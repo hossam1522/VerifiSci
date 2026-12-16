@@ -1,12 +1,16 @@
 package sources
 
 import (
+	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hossam1522/VerifiSci/pkg/cache"
@@ -14,7 +18,7 @@ import (
 	"github.com/hossam1522/VerifiSci/pkg/models"
 )
 
-const arXivBase = "http://export.arxiv.org/api/query"
+var arXivBase = "https://export.arxiv.org/api/query"
 
 type arXivFeed struct {
 	XMLName xml.Name     `xml:"feed"`
@@ -27,17 +31,24 @@ type arXivEntry struct {
 	Summary   string        `xml:"summary"`
 	Published string        `xml:"published"`
 	Authors   []arXivAuthor `xml:"author"`
+	DOI       string        `xml:"http://arxiv.org/schemas/atom doi"`
 }
 
 type arXivAuthor struct {
 	Name string `xml:"name"`
 }
 
+var arxivVersion = regexp.MustCompile(`v\d+$`)
+
+func arxivBaseID(id string) string {
+	return strings.ToLower(arxivVersion.ReplaceAllString(id, ""))
+}
+
 func parseArXivEntry(entry arXivEntry) models.Paper {
 	title := strings.Join(strings.Fields(entry.Title), " ")
 	abstract := strings.Join(strings.Fields(entry.Summary), " ")
 
-	var authors []string
+	authors := []string{}
 	for _, a := range entry.Authors {
 		if n := strings.TrimSpace(a.Name); n != "" {
 			authors = append(authors, n)
@@ -58,7 +69,7 @@ func parseArXivEntry(entry arXivEntry) models.Paper {
 		Title:     title,
 		Authors:   authors,
 		Year:      yearStr,
-		DOI:       "",
+		DOI:       strings.TrimSpace(entry.DOI), // published-version DOI reported by arXiv itself
 		URL:       rawID,
 		Venue:     "arXiv",
 		Citations: 0,
@@ -71,122 +82,245 @@ func parseArXivEntry(entry arXivEntry) models.Paper {
 	}
 }
 
+var nonWord = regexp.MustCompile(`[^\w\s]`)
+
 func normalizeString(s string) string {
-	reg := regexp.MustCompile(`[^\w\s]`)
-	cleaned := reg.ReplaceAllString(s, "")
-	return strings.ToLower(strings.Join(strings.Fields(cleaned), " "))
+	return strings.ToLower(strings.Join(strings.Fields(nonWord.ReplaceAllString(s, "")), " "))
 }
 
-func EnrichPaperMetadata(paper *models.Paper, semanticKey string) {
-	if paper == nil || paper.Title == "" {
-		return
+func surname(name string) string {
+	f := strings.Fields(normalizeString(name))
+	if len(f) == 0 {
+		return ""
 	}
-	if paper.Citations > 0 && paper.DOI != "" {
-		return
-	}
-
-	// 1. Try Semantic Scholar if key available
-	if semanticKey != "" && paper.ArXivID != "" {
-		if sp, err := GetSemanticPaper(paper.ArXivID, "ARXIV", semanticKey); err == nil && sp != nil {
-			if paper.Citations == 0 && sp.Citations > 0 {
-				paper.Citations = sp.Citations
-			}
-			if paper.DOI == "" && sp.DOI != "" {
-				paper.DOI = sp.DOI
-			}
-			if (paper.Venue == "" || paper.Venue == "arXiv") && sp.Venue != "" {
-				paper.Venue = sp.Venue
-			}
-			return
-		}
-	}
-
-	// 2. Try OpenAlex title search
-	normTitle := normalizeString(paper.Title)
-	if searchResults, err := SearchOpenAlex(paper.Title, 3, "", "", "relevance"); err == nil {
-		for _, item := range searchResults {
-			itemNorm := normalizeString(item.Title)
-			if itemNorm == normTitle || (len(normTitle) > 10 && strings.Contains(itemNorm, normTitle)) {
-				if paper.Citations == 0 && item.Citations > 0 {
-					paper.Citations = item.Citations
-				}
-				if paper.DOI == "" && item.DOI != "" {
-					paper.DOI = item.DOI
-				}
-				return
-			}
-		}
-		if len(searchResults) > 0 {
-			if paper.Citations == 0 && searchResults[0].Citations > 0 {
-				paper.Citations = searchResults[0].Citations
-			}
-			if paper.DOI == "" && searchResults[0].DOI != "" {
-				paper.DOI = searchResults[0].DOI
-			}
-		}
-	}
+	return f[len(f)-1]
 }
 
-func SearchArXiv(query string, limit int, semanticKey string) ([]models.Paper, error) {
-	if limit <= 0 {
-		limit = 10
+// sameWork accepts a title-search hit only on an exact normalized-title match plus
+// agreement on at least one author surname or the year. No substring matching.
+func sameWork(p, c *models.Paper) bool {
+	if normalizeString(p.Title) == "" || normalizeString(p.Title) != normalizeString(c.Title) {
+		return false
 	}
-	cacheK := cache.Key("arxiv_search", query, strconv.Itoa(limit))
-	if cached, ok := cache.Get[[]models.Paper](cacheK, time.Hour); ok {
-		return *cached, nil
+	if p.Year != "" && p.Year == c.Year {
+		return true
+	}
+	for _, a := range p.Authors {
+		for _, b := range c.Authors {
+			if s := surname(a); s != "" && s == surname(b) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Enrichment budget (avoids the N+1 of one sequential, 3x-retried, 25s-timeout lookup
+// per arXiv result): only the first maxEnrich papers are enriched, enrichConcurrency at a
+// time, each with a single attempt per lookup and an enrichTimeout budget per paper.
+var (
+	maxEnrich         = 10
+	enrichConcurrency = 4
+	enrichTimeout     = 8 * time.Second
+)
+
+// EnrichPaperMetadata fills missing citations/DOI/venue of an arXiv paper from a lookup
+// that identifies the same work: Semantic Scholar by arXiv ID (with key), OpenAlex by the
+// arXiv-reported DOI or 10.48550/arXiv.<id>, else a strict OpenAlex title match (sameWork).
+// With no confident match the paper is left untouched. A non-nil error means a lookup
+// failed (the result should not be cached).
+func EnrichPaperMetadata(paper *models.Paper, semanticKey string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), enrichTimeout)
+	defer cancel()
+	return enrichPaper(ctx, paper, semanticKey)
+}
+
+func enrichPaper(ctx context.Context, paper *models.Paper, semanticKey string) error {
+	if paper == nil || paper.Title == "" || (paper.Citations > 0 && paper.DOI != "") {
+		return nil
+	}
+
+	var match *models.Paper
+	var failed error
+	note := func(p *models.Paper, err error) {
+		if err == nil && p != nil {
+			match = p
+		} else if err != nil && !errors.Is(err, models.ErrNotFound) {
+			failed = err
+		}
+	}
+
+	if paper.ArXivID != "" {
+		if semanticKey != "" {
+			note(getSemanticPaper(ctx, arxivBaseID(paper.ArXivID), "ARXIV", semanticKey, 1))
+		}
+		if match == nil {
+			doi := paper.DOI
+			if doi == "" {
+				doi = "10.48550/arXiv." + arxivBaseID(paper.ArXivID)
+			}
+			note(getOpenAlexByDOI(ctx, doi, 1))
+		}
+	}
+	if match == nil {
+		hits, err := searchOpenAlex(ctx, paper.Title, 5, "", "", "relevance", 1)
+		note(nil, err)
+		for i := range hits {
+			if sameWork(paper, &hits[i]) {
+				match = &hits[i]
+				break
+			}
+		}
+	}
+	if match == nil {
+		return failed
+	}
+
+	if paper.Citations == 0 {
+		paper.Citations = match.Citations
+	}
+	if paper.DOI == "" {
+		paper.DOI = match.DOI
+	}
+	if (paper.Venue == "" || paper.Venue == "arXiv") && match.Venue != "" {
+		paper.Venue = match.Venue
+	}
+	return nil
+}
+
+// enrichPapers enriches papers in place within the budget above and reports whether
+// every attempted lookup completed (i.e. the result is safe to cache).
+func enrichPapers(papers []models.Paper, semanticKey string) bool {
+	sem := make(chan struct{}, enrichConcurrency)
+	var wg sync.WaitGroup
+	var failed atomic.Bool
+	for i := range min(len(papers), maxEnrich) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if EnrichPaperMetadata(&papers[i], semanticKey) != nil {
+				failed.Store(true)
+			}
+		}()
+	}
+	wg.Wait()
+	return !failed.Load()
+}
+
+var arxivQueryToken = regexp.MustCompile(`"[^"]*"|\S+`)
+
+// arXivSearchParams builds the arXiv API query: every term (or "quoted phrase") is
+// AND-ed as all:<term>, years become a submittedDate range, and sort maps to sortBy.
+// notes lists filters arXiv cannot honour.
+func arXivSearchParams(query, yearFrom, yearTo, sortOrder string) (url.Values, []string) {
+	var terms []string
+	for _, tok := range arxivQueryToken.FindAllString(query, -1) {
+		// Lowercase so words like AND/OR/ANDNOT can't act as operators; drop syntax chars.
+		t := strings.Join(strings.Fields(strings.ToLower(strings.NewReplacer(`"`, " ", "(", " ", ")", " ", ":", " ", "[", " ", "]", " ").Replace(tok))), " ")
+		switch {
+		case t == "":
+		case strings.Contains(t, " "):
+			terms = append(terms, `all:"`+t+`"`)
+		default:
+			terms = append(terms, "all:"+t)
+		}
+	}
+	if yearFrom != "" || yearTo != "" {
+		from, to := yearFrom, yearTo
+		if from == "" {
+			from = "1991"
+		}
+		if to == "" {
+			to = "9999"
+		}
+		terms = append(terms, fmt.Sprintf("submittedDate:[%s01010000 TO %s12312359]", from, to))
 	}
 
 	params := url.Values{}
-	params.Set("search_query", fmt.Sprintf("all:%s", query))
+	params.Set("search_query", strings.Join(terms, " AND "))
 	params.Set("start", "0")
-	params.Set("max_results", strconv.Itoa(limit))
-	params.Set("sortBy", "relevance")
-
-	reqURL := fmt.Sprintf("%s?%s", arXivBase, params.Encode())
-	body, err := client.SafeGet(reqURL, nil, 3)
-	if err != nil {
-		return nil, err
+	var notes []string
+	switch sortOrder {
+	case "date":
+		params.Set("sortBy", "submittedDate")
+		params.Set("sortOrder", "descending")
+	case "citations":
+		params.Set("sortBy", "relevance")
+		notes = append(notes, "cannot honour sort=citations (arXiv has no citation counts); arXiv results fetched by relevance")
+	default:
+		params.Set("sortBy", "relevance")
 	}
-
-	var feed arXivFeed
-	if err := xml.Unmarshal(body, &feed); err != nil {
-		return nil, err
-	}
-
-	var results []models.Paper
-	for _, entry := range feed.Entries {
-		p := parseArXivEntry(entry)
-		EnrichPaperMetadata(&p, semanticKey)
-		results = append(results, p)
-	}
-
-	_ = cache.Set(cacheK, results)
-	return results, nil
+	return params, notes
 }
 
+// SearchArXiv searches arXiv. notes lists filters that arXiv cannot honour.
+func SearchArXiv(query string, limit int, yearFrom, yearTo, sortOrder string, semanticKey string) (papers []models.Paper, notes []string, err error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	params, notes := arXivSearchParams(query, yearFrom, yearTo, sortOrder)
+	params.Set("max_results", strconv.Itoa(limit))
+
+	cacheK := cache.Key("arxiv_search", params.Encode(), strconv.FormatBool(semanticKey != ""))
+	if cached, ok := cache.Get[[]models.Paper](cacheK, time.Hour); ok {
+		return *cached, notes, nil
+	}
+
+	feed, err := fetchArXiv(params)
+	if err != nil {
+		return nil, notes, err
+	}
+
+	results := []models.Paper{}
+	for _, entry := range feed.Entries {
+		results = append(results, parseArXivEntry(entry))
+	}
+	if enrichPapers(results, semanticKey) {
+		_ = cache.Set(cacheK, results)
+	}
+	return results, notes, nil
+}
+
+func fetchArXiv(params url.Values) (*arXivFeed, error) {
+	body, err := client.SafeGet(fmt.Sprintf("%s?%s", arXivBase, params.Encode()), nil, 3)
+	if err != nil {
+		return nil, fmt.Errorf("arxiv: %w", err)
+	}
+	var feed arXivFeed
+	if err := xml.Unmarshal(body, &feed); err != nil {
+		return nil, fmt.Errorf("arxiv: decode response: %w", err)
+	}
+	return &feed, nil
+}
+
+// GetArXivPaper fetches one arXiv paper. Errors wrap models.ErrNotFound when arXiv
+// answers with no (matching) entry.
 func GetArXivPaper(arxivID string, semanticKey string) (*models.Paper, error) {
-	cacheK := cache.Key("arxiv_paper", arxivID)
+	cacheK := cache.Key("arxiv_paper", strings.ToLower(arxivID), strconv.FormatBool(semanticKey != ""))
 	if cached, ok := cache.Get[models.Paper](cacheK, time.Hour); ok {
 		return cached, nil
 	}
 
-	reqURL := fmt.Sprintf("%s?id_list=%s&max_results=1", arXivBase, url.QueryEscape(arxivID))
-	body, err := client.SafeGet(reqURL, nil, 3)
+	params := url.Values{}
+	params.Set("id_list", arxivID)
+	params.Set("max_results", "1")
+	feed, err := fetchArXiv(params)
 	if err != nil {
 		return nil, err
 	}
 
-	var feed arXivFeed
-	if err := xml.Unmarshal(body, &feed); err != nil {
-		return nil, err
+	for _, e := range feed.Entries {
+		p := parseArXivEntry(e)
+		if arxivBaseID(p.ArXivID) != arxivBaseID(arxivID) {
+			continue // e.g. legacy API error entries
+		}
+		papers := []models.Paper{p}
+		if enrichPapers(papers, semanticKey) {
+			_ = cache.Set(cacheK, papers[0])
+		}
+		return &papers[0], nil
 	}
-	if len(feed.Entries) == 0 {
-		return nil, fmt.Errorf("paper not found on arXiv")
-	}
-
-	paper := parseArXivEntry(feed.Entries[0])
-	EnrichPaperMetadata(&paper, semanticKey)
-
-	_ = cache.Set(cacheK, paper)
-	return &paper, nil
+	return nil, fmt.Errorf("arxiv: no paper with ID %s: %w", arxivID, models.ErrNotFound)
 }

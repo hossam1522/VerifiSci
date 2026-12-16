@@ -1,36 +1,37 @@
 package sources
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hossam1522/VerifiSci/pkg/cache"
-	"github.com/hossam1522/VerifiSci/pkg/client"
 	"github.com/hossam1522/VerifiSci/pkg/models"
 )
 
-const semanticBase = "https://api.semanticscholar.org/graph/v1"
+var semanticBase = "https://api.semanticscholar.org/graph/v1"
 
 type semanticSearchResponse struct {
 	Data []semanticPaper `json:"data"`
 }
 
 type semanticPaper struct {
-	PaperID       string              `json:"paperId"`
-	Title         string              `json:"title"`
-	Year          int                 `json:"year"`
-	Abstract      string              `json:"abstract"`
-	URL           string              `json:"url"`
-	Venue         string              `json:"venue"`
-	CitationCount int                 `json:"citationCount"`
-	Authors       []semanticAuthor    `json:"authors"`
-	ExternalIDs   map[string]string   `json:"externalIds"`
-	OpenAccessPDF *semanticPDF        `json:"openAccessPdf"`
-	Journal       *semanticJournal    `json:"journal"`
-	TLDR          *semanticTLDR       `json:"tldr"`
+	PaperID       string            `json:"paperId"`
+	Title         string            `json:"title"`
+	Year          int               `json:"year"`
+	Abstract      string            `json:"abstract"`
+	URL           string            `json:"url"`
+	Venue         string            `json:"venue"`
+	CitationCount int               `json:"citationCount"`
+	Authors       []semanticAuthor  `json:"authors"`
+	ExternalIDs   map[string]string `json:"externalIds"`
+	OpenAccessPDF *semanticPDF      `json:"openAccessPdf"`
+	Journal       *semanticJournal  `json:"journal"`
+	TLDR          *semanticTLDR     `json:"tldr"`
 }
 
 type semanticAuthor struct {
@@ -52,7 +53,7 @@ type semanticTLDR struct {
 }
 
 func parseSemanticPaper(p semanticPaper) models.Paper {
-	var authors []string
+	authors := []string{}
 	for _, a := range p.Authors {
 		if a.Name != "" {
 			authors = append(authors, a.Name)
@@ -96,41 +97,45 @@ func parseSemanticPaper(p semanticPaper) models.Paper {
 	}
 
 	return models.Paper{
-		Title:       p.Title,
-		Authors:     authors,
-		Year:        yearStr,
-		DOI:         doi,
-		URL:         paperURL,
-		Venue:       p.Venue,
-		Journal:     journalName,
-		Volume:      volume,
-		Pages:       pages,
-		Citations:   p.CitationCount,
-		Abstract:    abstract,
-		Source:      "semantic_scholar",
-		PDFURL:      pdfURL,
-		BibTeXKey:   models.MakeBibTeXKey(authors, yearStr, p.Title),
-		Type:        "article",
-		ArXivID:     arxivID,
+		Title:     p.Title,
+		Authors:   authors,
+		Year:      yearStr,
+		DOI:       doi,
+		URL:       paperURL,
+		Venue:     p.Venue,
+		Journal:   journalName,
+		Volume:    volume,
+		Pages:     pages,
+		Citations: p.CitationCount,
+		Abstract:  abstract,
+		Source:    "semantic_scholar",
+		PDFURL:    pdfURL,
+		BibTeXKey: models.MakeBibTeXKey(authors, yearStr, p.Title),
+		Type:      "article",
+		ArXivID:   arxivID,
 	}
 }
 
+// semanticIDPrefix maps our identifier types to Semantic Scholar's paper-ID prefixes.
+var semanticIDPrefix = map[string]string{
+	"DOI":      "DOI",
+	"ARXIV":    "ARXIV",
+	"PMID":     "PMID",
+	"CORPUSID": "CorpusId",
+	"URL":      "URL",
+}
+
+// errSemanticKeyRequired is a lookup failure (not a not-found): the source was not usable.
+var errSemanticKeyRequired = errors.New("semantic: a Semantic Scholar API key is required")
+
+// getSemanticHeaders sends only the API key; User-Agent/Accept come from pkg/client.
 func getSemanticHeaders(apiKey string) map[string]string {
-	headers := map[string]string{
-		"User-Agent":      "PostmanRuntime/7.56.1",
-		"Accept":          "*/*",
-		"Cache-Control":   "no-cache",
-		"Accept-Encoding": "gzip, deflate, br",
-	}
-	if apiKey != "" {
-		headers["x-api-key"] = apiKey
-	}
-	return headers
+	return map[string]string{"x-api-key": apiKey}
 }
 
 func SearchSemanticScholar(query string, limit int, yearFrom string, yearTo string, sortOrder string, apiKey string) ([]models.Paper, error) {
 	if apiKey == "" {
-		return nil, nil // Skip silently when no API key provided
+		return nil, errSemanticKeyRequired
 	}
 	if limit <= 0 {
 		limit = 10
@@ -146,35 +151,22 @@ func SearchSemanticScholar(query string, limit int, yearFrom string, yearTo stri
 	params.Set("limit", strconv.Itoa(limit))
 	params.Set("fields", "title,authors,year,abstract,url,venue,externalIds,citationCount,publicationDate,openAccessPdf,journal")
 
-	if yearFrom != "" && yearTo != "" {
-		params.Set("year", fmt.Sprintf("%s-%s", yearFrom, yearTo))
-	} else if yearFrom != "" {
-		params.Set("year", fmt.Sprintf("%s-", yearFrom))
-	} else if yearTo != "" {
-		params.Set("year", fmt.Sprintf("-%s", yearTo))
+	if yearFrom != "" || yearTo != "" {
+		params.Set("year", yearFrom+"-"+yearTo)
 	}
 
-	if sortOrder != "" && sortOrder != "relevance" {
-		if sortOrder == "citations" {
-			params.Set("sort", "citationCount:desc")
-		} else if sortOrder == "date" {
-			params.Set("sort", "publicationDate:desc")
-		}
-	}
-
-	reqURL := fmt.Sprintf("%s/paper/search?%s", semanticBase, params.Encode())
-	headers := getSemanticHeaders(apiKey)
-	body, err := client.SafeGet(reqURL, headers, 3)
-	if err != nil {
-		return nil, err
+	if sortOrder == "citations" {
+		params.Set("sort", "citationCount:desc")
+	} else if sortOrder == "date" {
+		params.Set("sort", "publicationDate:desc")
 	}
 
 	var resp semanticSearchResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
+	if err := fetchJSON(context.Background(), "semantic", fmt.Sprintf("%s/paper/search?%s", semanticBase, params.Encode()), getSemanticHeaders(apiKey), 3, &resp); err != nil {
 		return nil, err
 	}
 
-	var results []models.Paper
+	results := []models.Paper{}
 	for _, item := range resp.Data {
 		results = append(results, parseSemanticPaper(item))
 	}
@@ -183,12 +175,23 @@ func SearchSemanticScholar(query string, limit int, yearFrom string, yearTo stri
 	return results, nil
 }
 
+// GetSemanticPaper looks a paper up by idType (DOI, ARXIV, PMID, CORPUSID, URL).
+// 404 wraps models.ErrNotFound; a missing key or 429/5xx is a plain (lookup-failed) error.
 func GetSemanticPaper(identifier string, idType string, apiKey string) (*models.Paper, error) {
+	return getSemanticPaper(context.Background(), identifier, idType, apiKey, 3)
+}
+
+func getSemanticPaper(ctx context.Context, identifier string, idType string, apiKey string, retries int) (*models.Paper, error) {
 	if apiKey == "" {
-		return nil, fmt.Errorf("no API key")
+		return nil, errSemanticKeyRequired
+	}
+	idType = strings.ToUpper(idType)
+	prefix, ok := semanticIDPrefix[idType]
+	if !ok {
+		return nil, fmt.Errorf("semantic: unsupported identifier type %q", idType)
 	}
 
-	cacheK := cache.Key("semantic_paper", identifier, idType, apiKey)
+	cacheK := cache.Key("semantic_paper", strings.ToLower(identifier), idType, apiKey)
 	if cached, ok := cache.Get[models.Paper](cacheK, time.Hour); ok {
 		return cached, nil
 	}
@@ -196,19 +199,13 @@ func GetSemanticPaper(identifier string, idType string, apiKey string) (*models.
 	params := url.Values{}
 	params.Set("fields", "title,authors,year,abstract,url,venue,externalIds,citationCount,publicationDate,openAccessPdf,journal,referenceCount,tldr")
 
-	reqURL := fmt.Sprintf("%s/paper/%s:%s?%s", semanticBase, url.PathEscape(idType), url.PathEscape(identifier), params.Encode())
-	headers := getSemanticHeaders(apiKey)
-	body, err := client.SafeGet(reqURL, headers, 3)
-	if err != nil {
-		return nil, err
-	}
-
+	reqURL := fmt.Sprintf("%s/paper/%s?%s", semanticBase, url.PathEscape(prefix+":"+identifier), params.Encode())
 	var p semanticPaper
-	if err := json.Unmarshal(body, &p); err != nil {
+	if err := fetchJSON(ctx, "semantic", reqURL, getSemanticHeaders(apiKey), retries, &p); err != nil {
 		return nil, err
 	}
-	if p.Title == "" {
-		return nil, fmt.Errorf("paper not found on Semantic Scholar")
+	if p.Title == "" || (idType == "DOI" && !sameDOI(p.ExternalIDs["DOI"], identifier)) {
+		return nil, fmt.Errorf("semantic: no paper matching %s:%s: %w", prefix, identifier, models.ErrNotFound)
 	}
 
 	paper := parseSemanticPaper(p)

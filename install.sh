@@ -103,14 +103,37 @@ main() {
   }
   trap cleanup EXIT INT TERM
 
+  ASSET="$ARCHIVE_NAME"
   info "Downloading ${DOWNLOAD_URL}..."
   if ! curl -fSL --progress-bar "$DOWNLOAD_URL" -o "${TMP_DIR}/${ARCHIVE_NAME}"; then
     # Fallback to unversioned archive name if versioned download failed
-    ALT_ARCHIVE="verifisci-${OS}-${ARCH}.${EXT}"
-    ALT_URL="${GITHUB_URL}/releases/download/${VERSION}/${ALT_ARCHIVE}"
+    ASSET="verifisci-${OS}-${ARCH}.${EXT}"
+    ALT_URL="${GITHUB_URL}/releases/download/${VERSION}/${ASSET}"
     if ! curl -fSL --progress-bar "$ALT_URL" -o "${TMP_DIR}/${ARCHIVE_NAME}"; then
       error "Failed to download VerifiSci archive from ${DOWNLOAD_URL}"
     fi
+  fi
+
+  # Verify sha256 against the release checksums.txt ("<hash>  <filename>")
+  info "Verifying checksum..."
+  if command -v sha256sum >/dev/null 2>&1; then
+    SHA_CMD="sha256sum"
+  elif command -v shasum >/dev/null 2>&1; then
+    SHA_CMD="shasum -a 256"
+  else
+    error "Neither sha256sum nor shasum found; cannot verify download."
+  fi
+  if ! curl -fsSL "${GITHUB_URL}/releases/download/${VERSION}/checksums.txt" -o "${TMP_DIR}/checksums.txt"; then
+    error "Failed to download checksums.txt for ${VERSION}; refusing to install unverified binary."
+  fi
+  EXPECTED=$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1; exit }' "${TMP_DIR}/checksums.txt")
+  if [ -z "$EXPECTED" ]; then
+    error "No checksum entry for ${ASSET} in checksums.txt."
+  fi
+  # shellcheck disable=SC2086
+  ACTUAL=$($SHA_CMD "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{ print $1 }')
+  if [ "$EXPECTED" != "$ACTUAL" ]; then
+    error "Checksum mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL})."
   fi
 
   # Extract archive
@@ -159,23 +182,22 @@ main() {
 
   if [ -w "$TARGET_DIR" ]; then
     mv "$BIN_SRC" "$TARGET_PATH"
+  elif command -v sudo >/dev/null 2>&1 && (sudo -n true 2>/dev/null || [ -t 0 ]); then
+    sudo mv "$BIN_SRC" "$TARGET_PATH"
+  elif [ -n "${INSTALL_DIR:-}" ]; then
+    error "${TARGET_DIR} is not writable and non-interactive sudo is unavailable."
   else
-    if command -v sudo >/dev/null 2>&1 && [ -t 0 ]; then
-      sudo mv "$BIN_SRC" "$TARGET_PATH"
-    else
-      # If cannot write to /usr/local/bin and cannot sudo, try ~/.local/bin
-      USER_BIN="$HOME/.local/bin"
-      mkdir -p "$USER_BIN"
-      TARGET_PATH="${USER_BIN}/${BIN_NAME}"
-      mv "$BIN_SRC" "$TARGET_PATH"
-      info "Installed to ${TARGET_PATH} (since ${TARGET_DIR} is not user-writable)."
-      case ":$PATH:" in
-        *":$USER_BIN:"*) ;;
-        *)
-          printf "\033[33m[WARNING]\033[0m %s is not in your PATH. Add it with: export PATH=\"\$HOME/.local/bin:\$PATH\"\n" "$USER_BIN"
-          ;;
-      esac
-    fi
+    USER_BIN="$HOME/.local/bin"
+    mkdir -p "$USER_BIN"
+    TARGET_PATH="${USER_BIN}/${BIN_NAME}"
+    mv "$BIN_SRC" "$TARGET_PATH"
+    info "Installed to ${TARGET_PATH} (since ${TARGET_DIR} is not user-writable)."
+    case ":$PATH:" in
+      *":$USER_BIN:"*) ;;
+      *)
+        printf "\033[33m[WARNING]\033[0m %s is not in your PATH. Add it with: export PATH=\"\$HOME/.local/bin:\$PATH\"\n" "$USER_BIN"
+        ;;
+    esac
   fi
 
   chmod +x "$TARGET_PATH"

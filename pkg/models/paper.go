@@ -7,24 +7,24 @@ import (
 )
 
 type Paper struct {
-	Title       string   `json:"title"`
-	Authors     []string `json:"authors"`
-	Year        string   `json:"year"`
-	DOI         string   `json:"doi"`
-	URL         string   `json:"url"`
-	Venue       string   `json:"venue"`
-	Journal     string   `json:"journal,omitempty"`
-	Volume      string   `json:"volume,omitempty"`
-	Issue       string   `json:"issue,omitempty"`
-	Pages       string   `json:"pages,omitempty"`
-	Publisher   string   `json:"publisher,omitempty"`
-	Citations   int      `json:"citations"`
-	Abstract    string   `json:"abstract"`
-	Source      string   `json:"source"`
-	PDFURL      string   `json:"pdf_url"`
-	BibTeXKey   string   `json:"bibtex_key"`
-	Type        string   `json:"type"`
-	ArXivID     string   `json:"arxiv_id"`
+	Title     string   `json:"title"`
+	Authors   []string `json:"authors"`
+	Year      string   `json:"year"`
+	DOI       string   `json:"doi"`
+	URL       string   `json:"url"`
+	Venue     string   `json:"venue"`
+	Journal   string   `json:"journal,omitempty"`
+	Volume    string   `json:"volume,omitempty"`
+	Issue     string   `json:"issue,omitempty"`
+	Pages     string   `json:"pages,omitempty"`
+	Publisher string   `json:"publisher,omitempty"`
+	Citations int      `json:"citations"`
+	Abstract  string   `json:"abstract"`
+	Source    string   `json:"source"`
+	PDFURL    string   `json:"pdf_url"`
+	BibTeXKey string   `json:"bibtex_key"`
+	Type      string   `json:"type"`
+	ArXivID   string   `json:"arxiv_id"`
 }
 
 type SearchResult struct {
@@ -32,6 +32,8 @@ type SearchResult struct {
 	TotalResults int      `json:"total_results"`
 	Results      []Paper  `json:"results"`
 	SourcesUsed  []string `json:"sources_used"`
+	// Errors lists per-source failures (additive; omitted when every source succeeded).
+	Errors []SourceError `json:"errors,omitempty"`
 }
 
 type ReadResult struct {

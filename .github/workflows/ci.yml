@@ -23,8 +23,29 @@ jobs:
           go-version: '1.24'
           cache: true
 
+      - name: Format check
+        if: runner.os == 'Linux'
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then echo "$files"; exit 1; fi
+
+      - name: Vet
+        if: runner.os == 'Linux'
+        run: go vet ./...
+
+      - name: Run Tests (race)
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 ./...
+
       - name: Run Tests
-        run: go test -v ./...
+        if: runner.os != 'Linux'
+        run: go test ./...
 
       - name: Build Binary
-        run: go build -v .
+        run: go build -v ./cmd/verifisci
+
+      - name: Lint install.sh
+        if: runner.os == 'Linux'
+        run: |
+          sh -n install.sh
+          if command -v shellcheck >/dev/null; then shellcheck install.sh; else echo "shellcheck not installed: sh -n only"; fi
