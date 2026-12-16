@@ -1,0 +1,21 @@
+# Example: gate CI on hallucinated/broken BibTeX references.
+# Copy this file to your repo as .github/workflows/verify-bib.yml and adjust BIB_FILE.
+name: Verify bibliography
+
+on:
+  pull_request:
+    paths: ["**/*.bib"]
+  push:
+    paths: ["**/*.bib"]
+
+jobs:
+  verify-bib:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install VerifiSci (checksum-verified)
+        run: curl -fsSL https://raw.githubusercontent.com/hossam1522/VerifiSci/main/install.sh | sh
+      - name: Offline lint (duplicates, missing fields)
+        run: verifisci verify --bib paper/references.bib --lint
+      - name: Verify references exist and match their records
+        run: verifisci verify --bib paper/references.bib --text
