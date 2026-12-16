@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.hossam1522/verifisci",
+  "title": "VerifiSci",
+  "description": "Search, read, cite and verify academic papers. Catches hallucinated citations.",
+  "websiteUrl": "https://github.com/hossam1522/VerifiSci",
+  "repository": {
+    "url": "https://github.com/hossam1522/VerifiSci",
+    "source": "github"
+  },
+  "version": "1.0.2",
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/hossam1522/VerifiSci/releases/download/v1.0.2/verifisci.mcpb",
+      "fileSha256": "b654da10038d917952ff61d7115ee4eeac5fb7b33dc1ab833ad3a5c7a3187242",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "SEMANTIC_SCHOLAR_API_KEY",
+          "description": "Optional Semantic Scholar API key for higher rate limits and CorpusID lookups",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}

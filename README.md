@@ -8,6 +8,8 @@ so LLM agents and researchers work with real, checkable references instead of re
   It never checks whether a paper **supports a claim**: read the paper for that.
 - Single static binary; the only optional external tool is `pdftotext` (poppler-utils) for cleaner PDF text.
 
+![VerifiSci catching a hallucinated citation](assets/demo.gif)
+
 ## Installation
 
 ### Quick install (Linux / macOS)
@@ -228,6 +230,11 @@ found, status, paper, error, mismatches}], warnings}`. Full report is printed be
 
 Pass the Semantic Scholar key through `env`, **never in `args`** (arguments are visible in process listings and
 client logs). The key is optional.
+
+**Registry / bundle:** this server is published to the [MCP Registry](https://registry.modelcontextprotocol.io/)
+as `io.github.hossam1522/verifisci` (see `server.json`). The `verifisci.mcpb` bundle attached to each GitHub
+release is a self-contained MCPB package: download it, point any MCPB-aware client at it, no Go toolchain or
+PATH setup needed. The binary inside is the same static `verifisci` build as the release archives.
 
 **Protocol:** the server implements MCP `2025-06-18` (tool results carry `structuredContent`, tools declare
 `outputSchema`). A client that requests an older version gets `2024-11-05` with text content only (no

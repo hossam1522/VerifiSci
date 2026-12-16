@@ -32,3 +32,6 @@ Thumbs.db
 /verifisci
 /bin/
 /dist/
+
+# MCPB bundle (release asset, rebuilt per release)
+*.mcpb
