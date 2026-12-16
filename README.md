@@ -1,21 +1,36 @@
 # VerifiSci
 
-Fast, standalone CLI tool for academic paper search and citation generation. Built in Go with zero runtime dependencies. Designed for LLM agents and researchers to find and cite reliable academic sources without hallucination.
+Fast, standalone Go CLI and MCP server for searching, reading, citing, and verifying academic papers. Built with zero external runtime dependencies. Designed for LLM agents and researchers to work with real, verifiable academic references.
+
+Supported sources are **OpenAlex**, **Crossref**, **arXiv**, and **Semantic Scholar**. Google Scholar is **not** supported.
 
 ## Installation
 
 ### Option 1: Download Pre-compiled Binary (Recommended)
-Download the latest binary for your OS and architecture from [GitHub Releases](https://github.com/hossam1522/VerifiSci/releases):
+
+Download the archive for your OS and architecture from [GitHub Releases](https://github.com/hossam1522/VerifiSci/releases).
+
+> **Note:** Release asset filenames include the release tag (for example `v1.0.1`: `verifisci-v1.0.1-{linux,darwin}-{amd64,arm64}.tar.gz` and `verifisci-v1.0.1-windows-amd64.zip`). Update the tag in the URL below if a newer release is published.
 
 ```bash
 # Linux (x86_64)
-curl -sSL https://github.com/hossam1522/VerifiSci/releases/latest/download/verifisci-linux-amd64.tar.gz | tar -xz
+curl -sSL https://github.com/hossam1522/VerifiSci/releases/latest/download/verifisci-v1.0.1-linux-amd64.tar.gz | tar -xz
 sudo mv verifisci-linux-amd64 /usr/local/bin/verifisci
 
-# macOS (Apple Silicon M1-M4)
-curl -sSL https://github.com/hossam1522/VerifiSci/releases/latest/download/verifisci-darwin-arm64.tar.gz | tar -xz
+# Linux (arm64)
+curl -sSL https://github.com/hossam1522/VerifiSci/releases/latest/download/verifisci-v1.0.1-linux-arm64.tar.gz | tar -xz
+sudo mv verifisci-linux-arm64 /usr/local/bin/verifisci
+
+# macOS (Intel / amd64)
+curl -sSL https://github.com/hossam1522/VerifiSci/releases/latest/download/verifisci-v1.0.1-darwin-amd64.tar.gz | tar -xz
+sudo mv verifisci-darwin-amd64 /usr/local/bin/verifisci
+
+# macOS (Apple Silicon M1-M4 / arm64)
+curl -sSL https://github.com/hossam1522/VerifiSci/releases/latest/download/verifisci-v1.0.1-darwin-arm64.tar.gz | tar -xz
 sudo mv verifisci-darwin-arm64 /usr/local/bin/verifisci
 ```
+
+On Windows (`amd64`), download `verifisci-v1.0.1-windows-amd64.zip`, extract `verifisci-windows-amd64.exe`, and place it on your `PATH` as `verifisci.exe`.
 
 ### Option 2: Using `go install`
 ```bash
@@ -38,7 +53,43 @@ verifisci search "graph neural networks" --limit 5
 
 # Human-readable output
 verifisci search "transformer architecture" --text
+
+# Verify that references exist in academic databases
+verifisci verify 10.1038/nature14539 1706.03762
 ```
+
+## MCP Server
+
+VerifiSci includes a built-in Model Context Protocol (MCP `2024-11-05`) stdio server (`verifisci mcp`). All protocol messages are sent over stdin/stdout and diagnostics are written to stderr.
+
+Add VerifiSci to your MCP client configuration (Claude Desktop, Cursor, Claude Code, etc.):
+
+```json
+{
+  "mcpServers": {
+    "verifisci": {
+      "command": "verifisci",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+To enable Semantic Scholar in MCP mode, pass `"env": {"SEMANTIC_SCHOLAR_API_KEY": "your_key"}` or `"args": ["mcp", "--semantic-key", "your_key"]`.
+
+### Exposed MCP Tools
+
+| Tool | Required Args | Optional Args | Description |
+|------|---------------|---------------|-------------|
+| `search_papers` | `query` | `limit` (10), `source` (`openalex`/`crossref`/`arxiv`/`semantic`/`all`), `year_from`, `year_to`, `sort` (`relevance`/`citations`/`date`) | Search papers across academic databases (`all` includes `semantic` only when a key is set) |
+| `get_paper` | `identifier` | `type` (`DOI`/`ARXIV`/`URL`/`PMID`/`CORPUSID`, default `DOI`) | Fetch full bibliographic metadata for a paper |
+| `read_paper` | `identifier` | `type` (`DOI`), `max_chars` (20000), `include_full_text` (`true`), `abstract_only` (`false`), `conclusions_only` (`false`) | Read metadata, abstract, conclusions, and open-access PDF text |
+| `cite_paper` | `identifier` | `type` (`DOI`), `format` (`bibtex`/`apa`/`mla`, default `bibtex`) | Format a citation from verified paper metadata |
+| `verify_citations` | `references` | — (array of strings, max 25) | Check existence of DOIs, arXiv IDs, or URLs; returns per-reference status |
+
+## Agent Skill
+
+See [SKILL.md](SKILL.md) for the ready-to-use agent skill file covering triggers, MCP-first and CLI workflows, and citation guardrails.
 
 ## Commands
 
@@ -48,7 +99,7 @@ verifisci search "transformer architecture" --text
 # Basic search (default source: openalex, no API key needed)
 verifisci search "your query here" --limit 10
 
-# Search all available free sources
+# Search all free sources (adds semantic automatically if SEMANTIC_SCHOLAR_API_KEY / --semantic-key is set)
 verifisci search "attention mechanism" --source all --limit 15
 
 # Filter by year
@@ -71,7 +122,7 @@ verifisci search "graph neural networks" --bibtex
 
 | Flag | Values | Default | Description |
 |------|--------|---------|-------------|
-| `--source`, `-s` | `openalex`, `crossref`, `arxiv`, `semantic`, `google`, `all` | `openalex` | Data source |
+| `--source`, `-s` | `openalex`, `crossref`, `arxiv`, `semantic`, `all` | `openalex` | Data source |
 | `--limit`, `-n` | integer | `10` | Max results |
 | `--year-from` | YYYY | — | Filter from year |
 | `--year-to` | YYYY | — | Filter to year |
@@ -79,8 +130,61 @@ verifisci search "graph neural networks" --bibtex
 | `--text`, `-t` | flag | — | Human-readable output |
 | `--bibtex`, `-b` | flag | — | BibTeX-formatted output |
 | `--json`, `-j` | flag | — | JSON output (default) |
-| `--semantic-key` | string | — | Semantic Scholar API key |
-| `--proxy` | flag | — | Use proxy for Google Scholar |
+| `--semantic-key` | string | — | Semantic Scholar API key (global persistent flag) |
+
+### `get` — Get full paper details
+
+```bash
+# JSON output (default)
+verifisci get 10.1038/nature14539
+
+# Human-readable
+verifisci get 10.1038/nature14539 --text
+
+# BibTeX for a specific paper
+verifisci get 10.1038/nature14539 --bibtex
+```
+
+### `read` — Read paper content (abstract, conclusions, full text)
+
+Extracts what a paper actually says so an agent or researcher can cite it accurately without guessing from the title alone.
+
+```bash
+# Read an arXiv paper (gets metadata + abstract + full text + conclusions)
+verifisci read https://arxiv.org/abs/1706.03762 --type URL
+
+# Read by arXiv ID
+verifisci read 1706.03762 --type ARXIV
+
+# Read ONLY abstract and conclusions (ideal for LLM agents to save context tokens)
+verifisci read 1706.03762 --type ARXIV --no-full-text --text
+
+# Read only abstract or only conclusions
+verifisci read 1706.03762 --type ARXIV --abstract-only --text
+verifisci read 1706.03762 --type ARXIV --conclusions-only --text
+
+# Read entire paper with unlimited characters
+verifisci read 1706.03762 --type ARXIV --max-chars -1 --text
+
+# Read a paper by DOI (gets metadata + abstract, plus PDF if open access)
+verifisci read 10.1038/nature14539
+
+# Control character limit of extracted text
+verifisci read 1706.03762 --type ARXIV --max-chars 10000
+```
+
+**Options for `read`:**
+
+| Flag | Description |
+|------|-------------|
+| `--no-full-text`, `--summary` | Omits the full text entirely. Only returns metadata, abstract, and conclusions (great for minimizing LLM context tokens). |
+| `--abstract-only` | Only returns metadata and abstract. |
+| `--conclusions-only` | Only returns metadata and conclusions. |
+| `--max-chars N` | Maximum characters of full text (default: `20000`, `0` to omit, `-1` for unlimited). |
+| `--text`, `-t` | Output in clean, readable text format. |
+| `--json`, `-j` | Output as JSON (default). |
+
+**Note on paywalled papers:** For papers behind paywalls (e.g., Nature, IEEE), `read` retrieves metadata and abstract when available, but cannot download paywalled PDFs. Open-access PDFs (such as arXiv) provide full text and extracted conclusions.
 
 ### `cite` — Generate citations from a paper identifier
 
@@ -101,72 +205,41 @@ verifisci cite 1706.03762 --type ARXIV
 verifisci cite "https://arxiv.org/abs/1706.03762" --type URL
 ```
 
-### `get` — Get full paper details
+### `verify` — Verify citations
+
+`verify` checks whether cited references **exist** in academic databases (via DOI, arXiv ID, or `doi.org`/`arxiv.org` URL lookup). **It verifies reference existence only — it does not verify whether a paper supports a specific claim.**
 
 ```bash
-# JSON output (default)
-verifisci get 10.1038/nature14539
+# Verify positional references (JSON output by default; max 25)
+verifisci verify 10.1038/nature14539 1706.03762 https://arxiv.org/abs/1706.03762
 
-# Human-readable
-verifisci get 10.1038/nature14539 --text
+# Human-readable one-line status per reference
+verifisci verify 10.1038/nature14539 10.9999/fake.doi.example --text
 
-# BibTeX for a specific paper
-verifisci get 10.1038/nature14539 --bibtex
+# Verify entries in a BibTeX file (extracts doi / arXiv eprint / doi.org & arxiv.org URLs; max 200)
+verifisci verify --bib references.bib --text
+
+# Verify a newline-delimited list of DOIs/IDs (# comments and blank lines skipped; max 25)
+verifisci verify --doi-file dois.txt
 ```
 
-### `read` — Read paper content (abstract, conclusions, full text)
+**Exit codes:**
+- `0`: All references were found.
+- `1`: One or more references were not found (full JSON or `--text` output is still printed to stdout before exiting), or input/file validation failed.
 
-This is the critical command for LLM agents writing articles: it extracts what the paper actually says so the agent can cite it accurately without hallucinating.
+**Via MCP:** Use `verify_citations` with `{"references": ["10.1038/nature14539", "1706.03762"]}` (max 25). Each entry returns `{input, resolved_id, resolved_type, found, paper, error}`.
+
+### `mcp` — Run MCP stdio server
 
 ```bash
-# Read an arXiv paper (gets metadata + abstract + full text + conclusions)
-verifisci read https://arxiv.org/abs/1706.03762 --type URL
-
-# Read by arXiv ID
-verifisci read 1706.03762 --type ARXIV
-
-# Read ONLY abstract and conclusions (ideal for LLM agents to save context tokens)
-verifisci read 1706.03762 --type ARXIV --no-full-text --text
-
-# Read only abstract or only conclusions
-verifisci read 1706.03762 --type ARXIV --abstract-only --text
-verifisci read 1706.03762 --type ARXIV --conclusions-only --text
-
-# Read entire paper with unlimited characters
-verifisci read 1706.03762 --type ARXIV --max-chars -1 --text
-
-# Read a paper by DOI (gets metadata + abstract)
-verifisci read 10.1038/nature14539
-
-# Control character limit of extracted text
-verifisci read 1706.03762 --type ARXIV --max-chars 10000
-
-# Human-readable output (shows abstract, conclusions, and full text sections)
-verifisci read 1706.03762 --type ARXIV --text
+verifisci mcp
+# Or with Semantic Scholar enabled:
+verifisci mcp --semantic-key YOUR_KEY
 ```
-
-**Options for `read`:**
-
-| Flag | Description |
-|------|-------------|
-| `--no-full-text`, `--summary` | Omits the full text entirely. Only returns metadata, abstract, and conclusions (great for minimizing LLM context tokens). |
-| `--abstract-only` | Only returns metadata and abstract. |
-| `--conclusions-only` | Only returns metadata and conclusions. |
-| `--max-chars N` | Maximum characters of full text (default: 20000, `0` to omit, `-1` for unlimited). |
-| `--text`, `-t` | Output in clean, readable text format. |
-| `--json`, `-j` | Output as JSON (default). |
-
-**What `read` extracts:**
-- **Metadata**: title, authors, year, DOI, URL, citations
-- **Abstract**: full paper abstract
-- **Conclusions**: the conclusion/discussion section automatically extracted from the PDF
-- **Full text**: full paper text (or truncated at `--max-chars`, omitted when `--no-full-text` is used)
-
-**Note on paywalled papers:** For papers behind paywalls (e.g., Nature, IEEE), `read` will get metadata and abstract but cannot access the full text. arXiv papers are always fully accessible.
 
 ## JSON Output Format
 
-The default JSON output includes all fields an LLM agent needs:
+The default JSON output for `search` includes all fields an LLM agent needs:
 
 ```json
 {
@@ -180,17 +253,17 @@ The default JSON output includes all fields an LLM agent needs:
       "doi": "10.1109/tnn.2008.2005605",
       "url": "https://doi.org/10.1109/tnn.2008.2005605",
       "venue": "IEEE Transactions on Neural Networks",
-      "citations": 9272,
-      "abstract": "Many underlying relationships among data...",
-      "source": "openalex",
-      "pdf_url": null,
-      "bibtex_key": "Scarselli2008the",
-      "type": "article",
       "journal": "IEEE Transactions on Neural Networks",
       "volume": "20",
       "issue": "1",
       "pages": "61-80",
       "publisher": "Institute of Electrical and Electronics Engineers",
+      "citations": 9272,
+      "abstract": "Many underlying relationships among data...",
+      "source": "openalex",
+      "pdf_url": "",
+      "bibtex_key": "Scarselli2008the",
+      "type": "article",
       "arxiv_id": ""
     }
   ],
@@ -200,52 +273,36 @@ The default JSON output includes all fields an LLM agent needs:
 
 ## Data Sources
 
+Sources are **exactly** OpenAlex, Crossref, arXiv, and Semantic Scholar. Google Scholar is **not** supported.
+
 ### OpenAlex (default, recommended)
 - **No API key required**
-- Free and open, comprehensive index of ~250M works
-- Best overall relevance for academic queries
-- Rate limit: ~10 requests/second
+- Free and open index of academic works
+- Strong general relevance and metadata coverage
 
 ### arXiv
 - **No API key required**
-- Preprints in physics, CS, math, statistics
-- Full-text PDF available for most papers
+- Preprints in physics, CS, math, statistics, and related fields
+- Full-text PDFs available
 
-### CrossRef
+### Crossref
 - **No API key required**
-- DOI registry, good for citation metadata
-- Best for BibTeX generation from DOIs
+- Official DOI registration agency metadata
+- Useful for bibliographic details and BibTeX generation from DOIs
 
 ### Semantic Scholar
-- **API key recommended** (free at [semanticscholar.org](https://www.semanticscholar.org/product/api#api-key-form))
-- Set env var: `export SEMANTIC_SCHOLAR_API_KEY=your_key_here`
-- Or pass via CLI: `--semantic-key YOUR_KEY`
-- Without key: very limited rate limits
-- **Note on new keys:** even after the "your key has been approved" email, Semantic
-  Scholar's own docs warn it can take up to 24h for the key to actually propagate to
-  their auth backend — a fresh key returning 429 for the first few hours is expected,
-  not a sign it's misconfigured.
-- **HTTP/2 is required**, not just the key. Semantic Scholar's edge (CloudFront) 429s
-  requests made over HTTP/1.1 — which is what `requests`/plain `curl` speak by
-  default — even with a valid, active key and correct `x-api-key` header. It only lets
-  HTTP/2 requests through reliably. This is why Semantic Scholar calls in this codebase
-  go through `httpx` (`safe_get_http2`/`HTTP2_CLIENT`, `http2=True`) instead of the
-  `requests`-based `safe_get` used for the other sources. If you add another Semantic
-  Scholar endpoint, reuse `safe_get_http2`, not `safe_get` — the latter will look like
-  it's failing due to rate limits when the real cause is the protocol.
-- The `fields` query parameter only accepts Semantic Scholar's documented top-level
-  fields. `volume` and `pages` are **not** top-level fields (the API returns a `400`
-  for them) — they exist only nested inside `journal` (`journal.volume`,
-  `journal.pages`), which is already requested via the `journal` field.
-
-### Google Scholar
-- **No API key** (but uses scraping, may get rate-limited)
-- Use `--proxy` flag to attempt proxy rotation
-- Best for citation counts and gray literature
+- **API key recommended** (free at [semanticscholar.org](https://www.semanticscholar.org/product/api#api-key-form)); without a key, Semantic Scholar searches/lookups are skipped.
+- Set `export SEMANTIC_SCHOLAR_API_KEY=your_key_here` or pass `--semantic-key YOUR_KEY`.
+- New Semantic Scholar API keys can take up to 24 hours to propagate to their auth backend.
+- Upstream API behaviour: Semantic Scholar's `fields` parameter exposes `volume` and `pages` nested inside `journal` (`journal.volume`, `journal.pages`), not as top-level fields.
 
 ## Cache
 
-Results are cached in `~/.cache/verifisci/` for 30-60 minutes to reduce API calls. Clear with:
+Search and paper metadata responses are cached on disk as JSON files in `~/.cache/verifisci/`:
+- **1 hour TTL:** OpenAlex search/paper, Crossref search/paper, arXiv search/paper, Semantic Scholar paper lookup
+- **30 minute TTL:** Semantic Scholar search
+
+Extracted PDFs are not cached in `~/.cache/verifisci/`. Clear the cache with:
 
 ```bash
 rm -rf ~/.cache/verifisci
@@ -255,50 +312,34 @@ rm -rf ~/.cache/verifisci
 
 | Variable | Purpose |
 |----------|---------|
-| `SEMANTIC_SCHOLAR_API_KEY` | API key for Semantic Scholar (higher rate limits) |
+| `SEMANTIC_SCHOLAR_API_KEY` | API key for Semantic Scholar |
 
 ## For LLM Agent Usage
 
-The tool is designed to be called from an LLM agent workflow:
+Use VerifiSci via **MCP first** when your agent runtime supports MCP tools, or fall back to the **CLI** when running in a shell:
 
-1. **Find sources:** `verifisci search "topic" --limit 10 --json`
-2. **Read the paper:** `verifisci read ARXIV_ID_OR_DOI --text` — extracts abstract, conclusions, and full text so the agent knows what the paper actually says
-3. **Get details:** `verifisci get DOI --json`
-4. **Generate citation:** `verifisci cite DOI --format bibtex`
-5. **Insert into document:** Use the BibTeX key and citation in your LaTeX/Markdown
+1. **Search:** Call `search_papers` (CLI: `verifisci search "topic" --limit 10`)
+2. **Read (token-efficient):** Call `read_paper` with `include_full_text: false` first (CLI: `verifisci read ID --no-full-text --text`) to inspect abstract and conclusions before pulling full text
+3. **Cite:** Call `cite_paper` (CLI: `verifisci cite ID --format bibtex`)
+4. **Verify:** Call `verify_citations` (CLI: `verifisci verify ...` or `verifisci verify --bib refs.bib`) before finalizing any bibliography to confirm every cited reference exists
 
-Example agent workflow:
+CLI fallback example:
 ```bash
-# Agent searches for references
-verifisci search "transformer attention mechanism" --limit 5 --json
+# Search for references
+verifisci search "transformer attention mechanism" --limit 5
 
-# Agent reads the most relevant paper to understand it
-verifisci read 1706.03762 --type ARXIV --text
+# Read abstract and conclusions without full PDF text
+verifisci read 1706.03762 --type ARXIV --no-full-text --text
 
-# Agent now knows: what the paper argues, its conclusions, methodology
-# and can cite it properly without hallucinating
+# Generate the BibTeX citation
+verifisci cite 1706.03762 --type ARXIV
 
-# Generate the BibTeX citation for the paper
-python verifisci.py cite 1706.03762 --type ARXIV
+# Verify all references exist before delivering the document
+verifisci verify 1706.03762 10.1038/nature14539
 ```
-
-### Why `read` is important for LLM agents
-
-LLMs hallucinate citations. They often:
-- Invent plausible-sounding but non-existent papers
-- Misattribute findings to the wrong paper
-- Summarize a paper's conclusions incorrectly based on the title alone
-
-The `read` command gives the agent access to the actual paper content:
-- **Abstract** — what the paper claims to contribute
-- **Conclusions** — what the paper actually found
-- **Full text** (arXiv only) — methodology, experiments, results
-
-This lets the agent write about papers with real understanding, not just guesswork.
 
 ## Notes
 
-- OpenAlex is the default because it requires no API key and provides excellent results
-- The `--source all` option interleaves results from multiple sources and deduplicates by DOI/title
-- Semantic Scholar usually has the best relevance but needs an API key for reliable access
-- Google Scholar scraping can be unreliable; prefer OpenAlex or Semantic Scholar when possible
+- OpenAlex is the default search source because it requires no API key and covers broad disciplines.
+- `--source all` (and MCP `source: "all"`) queries `openalex`, `crossref`, and `arxiv` — plus `semantic` only when `SEMANTIC_SCHOLAR_API_KEY` or `--semantic-key` is provided — and interleaves/deduplicates results by DOI or normalized title.
+- Google Scholar is not supported; there is no `google` source or `--proxy` flag.

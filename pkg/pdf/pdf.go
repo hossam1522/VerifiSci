@@ -27,7 +27,7 @@ var (
 			`)(?:\s*[:\-–—\.]|\s*$)`,
 	)
 
-	inlineAckPattern = regexp.MustCompile(`(?i)\b(?:acknowledg(?:e)?ments?|references|bibliography)\b`)
+	inlineAckPattern = regexp.MustCompile(`(?i)\b(?:acknowledg(?:e)?ments?|ackno\s*wledg(?:e)?ments?|references|refer\s*ences|bibliography)\b`)
 	nextSecPattern   = regexp.MustCompile(`^\d+\s+[A-Z][a-zA-Z\s]{2,40}$`)
 )
 
@@ -149,6 +149,23 @@ func ExtractSection(text string, sectionNames []string, maxChars int) string {
 			strings.Join(escapedNames, "|") +
 			`)(?:\s*[:\-–—\.]|\s+and\s+.*|\s+remarks|\s*$)`,
 	)
+	// Inline header: many PDF extractors glue the previous sentence and the
+	// section heading into one long line (e.g. "...training set. 7 Conclusion").
+	// The anchored pattern above never fires there, so also accept a heading
+	// at a word boundary when it ENDS the line (optionally after punctuation).
+	// Numbered inline heading with body text following on the same line,
+	// e.g. "...sentences. 7 Conclusion In this work, we presented ...".
+	// Requires the section number so mid-sentence mentions never match.
+	numberedInlinePattern := regexp.MustCompile(
+		`(?i)(?:^|\s)(?:\d+|[ivxlcdm]+)(?:\.\d+)*[\.:\\)]?\s+(?:` +
+			strings.Join(escapedNames, "|") +
+			`)(?:\s*[:\-–—\.]|\s+and\s+.*|\s+remarks)?\s+`,
+	)
+	inlineHeaderPattern := regexp.MustCompile(
+		`(?i)(?:^|\s)(?:(?:section\s+)?(?:\d+|[ivxlcdm]+)(?:\.\d+)*[\.:\)]?\s+)?(?:` +
+			strings.Join(escapedNames, "|") +
+			`)(?:\s*[:\-–—\.]|\s+and\s+.*|\s+remarks)?\s*$`,
+	)
 
 	lines := strings.Split(text, "\n")
 	inSection := false
@@ -167,6 +184,27 @@ func ExtractSection(text string, sectionNames []string, maxChars int) string {
 		if !inSection {
 			if len(stripped) < 80 && headerPattern.MatchString(stripped) {
 				inSection = true
+				continue
+			}
+			if inlineHeaderPattern.MatchString(stripped) {
+				inSection = true
+				continue
+			}
+			// Fallback: heading glued mid-line with body text following it on
+			// the SAME line (common in two-column PDFs). Only accept a
+			// numbered heading ("7 Conclusion ...body...") so plain
+			// mid-sentence mentions ("In conclusion, ...") never trigger.
+			if loc := numberedInlinePattern.FindStringSubmatchIndex(stripped); loc != nil {
+				inSection = true
+				rest := strings.TrimSpace(stripped[loc[1]:])
+				if rest != "" {
+					collectedLines = append(collectedLines, rest)
+					chars += len(rest)
+					if chars > maxChars {
+						collectedLines = append(collectedLines, "[...truncated...]")
+						break
+					}
+				}
 				continue
 			}
 		}

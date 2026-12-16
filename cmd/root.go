@@ -17,12 +17,13 @@ var (
 
 var rootCmd = &cobra.Command{
 	Use:     "verifisci",
-	Short:   "VerifiSci - CLI academic search and citation tool for LLM agents",
+	Short:   "VerifiSci - Academic paper search, reading, citation, and verification tool for LLM agents",
 	Version: fmt.Sprintf("%s (commit: %s, built: %s)", Version, Commit, BuildDate),
-	Long: `VerifiSci is a CLI tool for searching academic sources and generating citations.
-Designed for LLM agents to find reliable academic references for writing articles/theses.
+	Long: `VerifiSci is a CLI and MCP tool for searching, reading, citing, and verifying academic papers.
+Designed for LLM agents and researchers to work with real, verifiable references.
 
-Sources: Semantic Scholar, CrossRef, OpenAlex, arXiv`,
+Sources: OpenAlex, Crossref, arXiv, Semantic Scholar
+Run 'verifisci mcp' for the MCP stdio server.`,
 }
 
 func Execute() {
