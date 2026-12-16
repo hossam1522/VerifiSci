@@ -6,11 +6,37 @@ Supported sources are **OpenAlex**, **Crossref**, **arXiv**, and **Semantic Scho
 
 ## Installation
 
-### Option 1: Download Pre-compiled Binary (Recommended)
+### Option 1: Quick Install (Recommended)
 
-Download the archive for your OS and architecture from [GitHub Releases](https://github.com/hossam1522/VerifiSci/releases).
+Automatically detects your OS (Linux, macOS) and architecture (x86_64, ARM64), downloads the latest release, and installs it:
 
-> **Note:** Release asset filenames include the release tag (for example `v1.0.1`: `verifisci-v1.0.1-{linux,darwin}-{amd64,arm64}.tar.gz` and `verifisci-v1.0.1-windows-amd64.zip`). Update the tag in the URL below if a newer release is published.
+```bash
+curl -fsSL https://raw.githubusercontent.com/hossam1522/VerifiSci/main/install.sh | bash
+```
+
+Or if you prefer a standalone shell command without downloading a script:
+
+```bash
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')"
+VERSION="$(curl -sSLI -o /dev/null -w '%{url_effective}' https://github.com/hossam1522/VerifiSci/releases/latest | grep -oE '[^/]+$')"
+curl -sSL "https://github.com/hossam1522/VerifiSci/releases/download/${VERSION}/verifisci-${VERSION}-${OS}-${ARCH}.tar.gz" | tar -xz
+sudo mv "verifisci-${OS}-${ARCH}" /usr/local/bin/verifisci
+```
+
+### Option 2: Manual Download
+
+Download the archive matching your platform from [GitHub Releases](https://github.com/hossam1522/VerifiSci/releases):
+
+| Platform | Architecture | Archive |
+|---|---|---|
+| **Linux** | x86_64 (`amd64`) | `verifisci-v1.0.1-linux-amd64.tar.gz` |
+| **Linux** | ARM64 (`arm64`, `aarch64`) | `verifisci-v1.0.1-linux-arm64.tar.gz` |
+| **macOS** | Apple Silicon (`arm64`, M1–M4) | `verifisci-v1.0.1-darwin-arm64.tar.gz` |
+| **macOS** | Intel (`amd64`, x86_64) | `verifisci-v1.0.1-darwin-amd64.tar.gz` |
+| **Windows** | x86_64 (`amd64`) | `verifisci-v1.0.1-windows-amd64.zip` |
+
+> Release asset filenames include the release tag (e.g. `v1.0.1`). Update the tag below if a newer release is published. Unversioned copies (e.g. `verifisci-linux-amd64.tar.gz`) are also published for convenience.
 
 ```bash
 # Linux (x86_64)
@@ -32,12 +58,14 @@ sudo mv verifisci-darwin-arm64 /usr/local/bin/verifisci
 
 On Windows (`amd64`), download `verifisci-v1.0.1-windows-amd64.zip`, extract `verifisci-windows-amd64.exe`, and place it on your `PATH` as `verifisci.exe`.
 
-### Option 2: Using `go install`
+Extract and place the binary into a directory in your `PATH` (e.g. `/usr/local/bin/verifisci`).
+
+### Option 3: Using `go install`
 ```bash
 go install github.com/hossam1522/VerifiSci@latest
 ```
 
-### Option 3: Build from Source
+### Option 4: Build from Source
 ```bash
 git clone https://github.com/hossam1522/VerifiSci.git
 cd VerifiSci
@@ -332,6 +360,9 @@ verifisci search "transformer attention mechanism" --limit 5
 verifisci read 1706.03762 --type ARXIV --no-full-text --text
 
 # Generate the BibTeX citation
+verifisci cite 1706.03762 --type ARXIV
+
+# Generate the BibTeX citation for the paper
 verifisci cite 1706.03762 --type ARXIV
 
 # Verify all references exist before delivering the document
